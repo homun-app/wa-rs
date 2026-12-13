@@ -23,18 +23,18 @@ use axum::extract::State;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::RwLock;
-use wa_rs::bot::{Bot, MessageContext};
-use wa_rs::client::Client;
-use wa_rs::pair_code::PairCodeOptions;
-use wa_rs_core::proto_helpers::MessageExt;
-use wa_rs_core::types::events::Event;
-use wa_rs_proto::whatsapp as wa;
-use wa_rs_tokio_transport::TokioWebSocketTransportFactory;
-use wa_rs_ureq_http::UreqHttpClient;
-
-use wa_rs::store::SqliteStore;
+use whatsapp_rust::Jid;
+use whatsapp_rust::bot::Bot;
+use whatsapp_rust::client::Client;
+use whatsapp_rust::pair_code::PairCodeOptions;
+use whatsapp_rust::proto_helpers::MessageExt;
+use whatsapp_rust::store::SqliteStore;
+use whatsapp_rust::time::{Instant, now_utc};
+use whatsapp_rust::types::message::MessageInfo;
+use whatsapp_rust::wacore::types::events::Event;
+use whatsapp_rust::waproto::whatsapp as wa;
 
 #[derive(Clone)]
 struct Callback {
@@ -49,8 +49,8 @@ struct AppState {
     jid: RwLock<Option<String>>,
     lid: RwLock<Option<String>>,
     self_chat_peer: RwLock<Option<String>>,
-    pending_own: RwLock<std::collections::HashMap<String, (String, std::time::Instant)>>,
-    recent_self: RwLock<Vec<(String, std::time::Instant)>>,
+    pending_own: RwLock<std::collections::HashMap<String, (String, Instant)>>,
+    recent_self: RwLock<Vec<(String, Instant)>>,
     connected: RwLock<bool>,
     logged_out: RwLock<bool>,
     last_error: RwLock<Option<String>>,
@@ -75,7 +75,7 @@ impl AppState {
             logged_out: RwLock::new(false),
             last_error: RwLock::new(None),
             last_pair_error: RwLock::new(None),
-            started_at: Utc::now(),
+            started_at: now_datetime(),
             db_path,
             callback,
         })
@@ -116,7 +116,10 @@ impl AppState {
 }
 
 fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string())
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| default.to_string())
 }
 
 /// Persist the paired identities next to the session db, and restore them at
@@ -151,8 +154,13 @@ async fn restore_identity(state: &Arc<AppState>, db_path: &str) {
     log::info!("restored paired identity from session store");
 }
 
+fn now_datetime() -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp_millis(now_utc().as_millis())
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
+}
+
 fn expires_in(timeout: Duration) -> DateTime<Utc> {
-    Utc::now() + chrono::TimeDelta::from_std(timeout).unwrap_or(chrono::TimeDelta::seconds(60))
+    now_datetime() + chrono::TimeDelta::from_std(timeout).unwrap_or(chrono::TimeDelta::seconds(60))
 }
 
 /// Deliver an inbound message to the engine callback. Blocking ureq call on
@@ -208,8 +216,18 @@ async fn send(
             Json(json!({"ok": false, "error": "bridge_not_ready"})),
         );
     };
-    let to = body.get("to").and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let text = body.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let to = body
+        .get("to")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let text = body
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
     if to.is_empty() || text.is_empty() {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -217,13 +235,25 @@ async fn send(
         );
     }
     // Accept bare phone numbers as well as full JIDs.
-    let mut jid_str = if to.contains('@') { to } else { format!("{to}@s.whatsapp.net") };
+    let mut jid_str = if to.contains('@') {
+        to
+    } else {
+        format!("{to}@s.whatsapp.net")
+    };
     // Self-chat routing: the self-chat only renders notes sent to the
     // account's phone-number JID. The companion JID and the account's LID
     // form are accepted by the server but land in invisible chats, so every
     // self-directed destination is rewritten to the bare PN form.
     {
-        let bare = |s: &str| s.split('@').next().unwrap_or("").split(':').next().unwrap_or("").to_string();
+        let bare = |s: &str| {
+            s.split('@')
+                .next()
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
         let own_jid = state.jid.read().await.clone();
         let own_lid = state.lid.read().await.clone();
         let peer = state.self_chat_peer.read().await.clone();
@@ -232,27 +262,24 @@ async fn send(
         let peer_user = peer.as_deref().map(bare).unwrap_or_default();
         let to_user = bare(&jid_str);
         let is_self_destination = !own_pn.is_empty()
-            && (to_user == own_pn || (!own_lid_user.is_empty() && to_user == own_lid_user)
+            && (to_user == own_pn
+                || (!own_lid_user.is_empty() && to_user == own_lid_user)
                 || (!peer_user.is_empty() && to_user == peer_user));
         if is_self_destination {
             jid_str = format!("{own_pn}@s.whatsapp.net");
         }
     }
-    let Ok(jid) = jid_str.parse() else {
+    let Ok(jid) = jid_str.parse::<Jid>() else {
         return (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"ok": false, "error": "invalid_jid"})),
         );
     };
-    let message = wa::Message {
-        extended_text_message: Some(Box::new(wa::message::ExtendedTextMessage {
-            text: Some(text),
-            ..Default::default()
-        })),
-        ..Default::default()
-    };
-    match client.send_message(jid, message).await {
-        Ok(id) => (axum::http::StatusCode::OK, Json(json!({"ok": true, "id": id}))),
+    match client.send_text(jid, text).await {
+        Ok(sent) => (
+            axum::http::StatusCode::OK,
+            Json(json!({"ok": true, "id": sent.message_id.as_str()})),
+        ),
         Err(e) => (
             axum::http::StatusCode::BAD_GATEWAY,
             Json(json!({"ok": false, "error": e.to_string()})),
@@ -266,8 +293,12 @@ async fn main() {
 
     let port: u16 = env_or("WA_BRIDGE_PORT", "8902").parse().unwrap_or(8902);
     let db_path = env_or("WA_BRIDGE_DB", "wa-bridge.db");
-    let phone = std::env::var("WA_BRIDGE_PHONE").ok().filter(|v| !v.trim().is_empty());
-    let custom_code = std::env::var("WA_BRIDGE_PAIR_CODE").ok().filter(|v| !v.trim().is_empty());
+    let phone = std::env::var("WA_BRIDGE_PHONE")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let custom_code = std::env::var("WA_BRIDGE_PAIR_CODE")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     let callback = Callback {
         url: env_or("WA_BRIDGE_CALLBACK_URL", ""),
         token: env_or("WA_BRIDGE_CALLBACK_TOKEN", ""),
@@ -276,18 +307,15 @@ async fn main() {
     let state = AppState::new(callback, db_path.clone());
     restore_identity(&state, &db_path).await;
 
-    let backend = match SqliteStore::new(&db_path).await {
-        Ok(store) => Arc::new(store),
+    let backend = match SqliteStore::open(&db_path).await {
+        Ok(store) => store,
         Err(e) => {
             log::error!("failed to open session db {db_path}: {e}");
             std::process::exit(1);
         }
     };
 
-    let mut builder = Bot::builder()
-        .with_backend(backend)
-        .with_transport_factory(TokioWebSocketTransportFactory::new())
-        .with_http_client(UreqHttpClient::new());
+    let mut builder = Bot::builder().with_backend(backend);
     if let Some(phone) = phone {
         log::info!("pair-code linking enabled for phone {phone}");
         builder = builder.with_pair_code(PairCodeOptions {
@@ -299,7 +327,7 @@ async fn main() {
 
     let event_state = state.clone();
     let events_db_path = db_path.clone();
-    let mut bot = builder
+    let bot = builder
         .on_event(move |event, client| {
             let state = event_state.clone();
             let db_path = events_db_path.clone();
@@ -311,14 +339,19 @@ async fn main() {
                         *guard = Some(client.clone());
                     }
                 }
-                match event {
-                    Event::PairingQrCode { code, timeout } => {
-                        log::info!("pairing QR available (valid {}s)", timeout.as_secs());
-                        *state.qr.write().await = Some((code, expires_in(timeout)));
+                match event.as_ref() {
+                    Event::PairingQrCode(qr) => {
+                        log::info!("pairing QR available (valid {}s)", qr.timeout.as_secs());
+                        *state.qr.write().await = Some((qr.code.clone(), expires_in(qr.timeout)));
                     }
-                    Event::PairingCode { code, timeout } => {
-                        log::info!("pair code available: {code}");
-                        *state.pair_code.write().await = Some((code, expires_in(timeout)));
+                    Event::PairingCode(pc) => {
+                        log::info!("pair code available: {}", pc.code);
+                        *state.pair_code.write().await =
+                            Some((pc.code.clone(), expires_in(pc.timeout)));
+                    }
+                    Event::PairingCodeError(err) => {
+                        log::error!("pair-code linking failed: {}", err.error);
+                        *state.last_pair_error.write().await = Some(err.error.clone());
                     }
                     Event::PairSuccess(success) => {
                         log::info!("paired as {} (lid {})", success.id, success.lid);
@@ -331,7 +364,12 @@ async fn main() {
                         *state.lid.write().await = Some(success.lid.to_string());
                         *state.logged_out.write().await = false;
                         *state.last_pair_error.write().await = None;
-                        persist_identity(&db_path, &success.id.to_string(), &success.lid.to_string(), None);
+                        persist_identity(
+                            &db_path,
+                            &success.id.to_string(),
+                            &success.lid.to_string(),
+                            None,
+                        );
                     }
                     Event::PairError(err) => {
                         // The phone showed an error: keep the server-provided
@@ -343,7 +381,8 @@ async fn main() {
                     Event::QrScannedWithoutMultidevice(_) => {
                         log::error!("QR scanned but the account has no multidevice support");
                         *state.last_pair_error.write().await = Some(
-                            "QR scansionato ma l'account non supporta i dispositivi collegati (multidevice)".to_string(),
+                            "QR scansionato ma l'account non supporta i dispositivi collegati (multidevice)"
+                                .to_string(),
                         );
                     }
                     Event::Connected(_) => {
@@ -360,9 +399,10 @@ async fn main() {
                         *state.connected.write().await = false;
                         *state.jid.write().await = None;
                     }
-                    Event::Message(msg, info) => {
-                        let ctx = MessageContext { message: msg, info, client };
-                        handle_message(&state, ctx).await;
+                    Event::Messages(batch) => {
+                        for inbound in batch {
+                            handle_message(&state, &inbound.message, &inbound.info).await;
+                        }
                     }
                     _ => {}
                 }
@@ -378,15 +418,7 @@ async fn main() {
         *state.client.write().await = Some(client);
     }
 
-    let run_state = state.clone();
-    let handle = match bot.run().await {
-        Ok(handle) => handle,
-        Err(e) => {
-            log::error!("bot failed to start: {e}");
-            *run_state.last_error.write().await = Some(e.to_string());
-            std::process::exit(1);
-        }
-    };
+    let mut handle = bot.spawn();
 
     let app = Router::new()
         .route("/health", get(health))
@@ -400,6 +432,7 @@ async fn main() {
         Ok(l) => l,
         Err(e) => {
             log::error!("failed to bind {addr}: {e}");
+            let _ = handle.shutdown().await;
             std::process::exit(1);
         }
     };
@@ -408,16 +441,23 @@ async fn main() {
     let server = async move { axum::serve(listener, app).await };
     tokio::pin!(server);
     tokio::select! {
-        _ = &mut server => {}
-        result = handle => {
-            log::error!("bot task terminated: {:?}", result);
+        _ = &mut server => {
+            let report = handle.shutdown().await;
+            log::info!("HTTP server stopped; bot shutdown: {report:?}");
+        }
+        outcome = &mut handle => {
+            log::error!("bot task terminated: {outcome:?}");
+        }
+        _ = tokio::signal::ctrl_c() => {
+            log::info!("shutdown signal received, flushing session...");
+            let report = handle.shutdown().await;
+            log::info!("bot shutdown outcome: {report:?}");
         }
     }
 }
 
-async fn handle_message(state: &Arc<AppState>, ctx: MessageContext) {
-    let info = &ctx.info;
-    let Some(text) = ctx.message.text_content() else {
+async fn handle_message(state: &Arc<AppState>, message: &wa::Message, info: &MessageInfo) {
+    let Some(text) = message.text_content() else {
         log::info!("dropped message without text content");
         return; // v1 bridges text messages only.
     };
@@ -429,7 +469,15 @@ async fn handle_message(state: &Arc<AppState>, ctx: MessageContext) {
     let sender = info.source.sender.to_string();
     let jid = state.jid.read().await.clone();
     let lid = state.lid.read().await.clone();
-    let bare = |s: &str| s.split('@').next().unwrap_or("").split(':').next().unwrap_or("").to_string();
+    let bare = |s: &str| {
+        s.split('@')
+            .next()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_string()
+    };
     let own_users: Vec<String> = [jid.clone(), lid.clone()]
         .into_iter()
         .flatten()
@@ -453,20 +501,23 @@ async fn handle_message(state: &Arc<AppState>, ctx: MessageContext) {
                 .pending_own
                 .write()
                 .await
-                .insert(chat.clone(), (text.to_string(), std::time::Instant::now()));
+                .insert(chat.clone(), (text.to_string(), Instant::now()));
             log::info!("dropped own message outside the self-chat");
             return;
         }
     } else {
         let peer = state.self_chat_peer.read().await.clone();
-        let from_peer = peer.as_deref().map(|p| bare(p) == bare(&sender)).unwrap_or(false);
+        let from_peer = peer
+            .as_deref()
+            .map(|p| bare(p) == bare(&sender))
+            .unwrap_or(false);
         if from_peer {
             self_note = true;
         } else {
             let mut pending = state.pending_own.write().await;
             let matched = pending
                 .get(&chat)
-                .map(|(t, at)| t == &text && at.elapsed() < std::time::Duration::from_secs(30))
+                .map(|(t, at)| t == text && at.elapsed() < std::time::Duration::from_secs(30))
                 .unwrap_or(false);
             if matched {
                 pending.remove(&chat);
@@ -488,24 +539,30 @@ async fn handle_message(state: &Arc<AppState>, ctx: MessageContext) {
         // The direct copy and the companion echo can both arrive: forward the
         // first, drop its duplicate.
         let mut recent = state.recent_self.write().await;
-        if recent.iter().any(|(t, at)| t == &text && at.elapsed() < std::time::Duration::from_secs(25)) {
+        if recent
+            .iter()
+            .any(|(t, at)| t == text && at.elapsed() < std::time::Duration::from_secs(25))
+        {
             log::info!("dropped duplicate self-note copy");
             return;
         }
-        recent.push((text.to_string(), std::time::Instant::now()));
+        recent.push((text.to_string(), Instant::now()));
         recent.retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(60));
     }
 
+    let timestamp = DateTime::<Utc>::from_timestamp_millis(info.timestamp.as_millis())
+        .unwrap_or_else(now_datetime)
+        .to_rfc3339();
     let mut body = json!({
         "source": "wa-rs-bridge",
         "message": {
-            "id": info.id.clone(),
+            "id": info.id.as_str(),
             "chat": chat,
             "sender": sender,
-            "push_name": info.push_name.clone(),
+            "push_name": info.push_name.as_str(),
             "is_group": info.source.is_group,
             "text": text,
-            "timestamp": info.timestamp.to_rfc3339(),
+            "timestamp": timestamp,
         }
     });
     if self_note {
@@ -519,5 +576,3 @@ async fn handle_message(state: &Arc<AppState>, ctx: MessageContext) {
     log::info!("forwarding message to engine callback (self_note={self_note})");
     push_callback(&state.callback, body).await;
 }
-
-

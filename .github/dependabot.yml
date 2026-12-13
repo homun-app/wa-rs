@@ -1,0 +1,91 @@
+# Dependency updates arrive as a few batched pull requests, not one per crate.
+# Configuration reference:
+# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+
+version: 2
+updates:
+  # One directory covers the whole workspace: the cargo updater reads the root
+  # Cargo.toml's `members` and resolves against the single shared Cargo.lock, so
+  # every crate under wacore/, storages/, transports/, plugins/, http_clients/,
+  # examples/ and tools/ is already in scope from here.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    # Group PRs, not individual bumps — 5 is headroom for the two groups below
+    # plus anything Dependabot has to split out (a security advisory opens its
+    # own PR regardless of grouping).
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      prefix-development: chore
+      include: scope
+    groups:
+      # The routine weekly batch: one PR, one CI matrix run, one merge.
+      cargo:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      # Majors ride in their own PR so a breaking bump that needs code changes
+      # never holds the routine batch hostage. They stay grouped rather than
+      # one-per-crate because most of this tree is 0.x, where Dependabot counts
+      # 0.24 -> 0.25 as a *minor* update even though Cargo treats it as
+      # breaking; splitting on the semver position alone would not buy the
+      # isolation it looks like it buys, so the split is only about keeping the
+      # rare loud PR separate from the quiet one.
+      cargo-major:
+        patterns:
+          - "*"
+        update-types:
+          - major
+    # zstd in tools/xtask-support must match wasmtime's internal zstd version line
+    # (0.13.x) to prevent duplicate crate bans in tools/oracle-task. Bump by hand
+    # when wasmtime upgrades to zstd 0.14+.
+    ignore:
+      - dependency-name: zstd
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # sqlite-wasm-rs must unify with the copy Diesel depends on (the direct
+      # edge only selects its wasm-bindgen hooks), and Diesel 2.4 caps that
+      # range at <0.7. A 0.7 bump splits the graph into two versions and
+      # breaks the wasm consumers. Bump by hand once Diesel accepts 0.7.
+      - dependency-name: sqlite-wasm-rs
+        update-types: ["version-update:semver-major"]
+
+  # Not previously configured, and the workflows show it: actions/cache is
+  # pinned at both v4 and v5, upload-artifact at v4, v7 and a bare SHA. One
+  # weekly PR keeps the matrix consistent. SHA pins are updated in place, with
+  # the version carried in a trailing comment.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: chore
+      include: scope
+    groups:
+      actions:
+        patterns:
+          - "*"
+    # The MSRV job pins `dtolnay/rust-toolchain` by a ref that names a *Rust
+    # version*, not a release of the action. The updater cannot see that: it
+    # compares the numbers, finds 1.100.0 larger than 1.95.0, and pins a
+    # toolchain that was not released then. That failed
+    # every pull request in the repository at toolchain install. The floor is
+    # raised by hand, next to `rust-version` in the root Cargo.toml, which is
+    # the pairing the job's own comment asks for.
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
+    # This also stops the SHA pin in `signal-durability-nightly.yml` being
+    # refreshed, which is collateral rather than intent: an ignore is per
+    # dependency, not per use. That pin is a reproducibility anchor for a
+    # nightly job rather than a floor that has to track anything, so it going
+    # stale costs less than the MSRV job breaking every week. Bump it by hand
+    # if a fix in the action ever matters there.
+
+  # The bootstrap image floats at rust:alpine. The actual compiler is pinned
+  # in rust-toolchain.toml and installed by rustup before cargo-chef runs.

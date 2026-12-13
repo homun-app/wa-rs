@@ -1,5 +1,5 @@
 use std::str::FromStr;
-use wa_rs_binary::jid::{Jid, JidExt, SERVER_JID};
+use wacore_binary::jid::{Jid, JidExt, SERVER_JID};
 
 #[test]
 fn test_jid_parsing_and_serialization() {
@@ -40,7 +40,10 @@ fn test_jid_parsing_and_serialization() {
 fn test_invalid_jid_parsing() {
     assert!(Jid::from_str("invalidjid").is_err());
 
-    assert!(Jid::from_str("user@server:device").is_ok());
+    // Unknown servers are now rejected by the Server enum
+    assert!(Jid::from_str("user@server:device").is_err());
+    // But known servers with device work fine
+    assert!(Jid::from_str("user@s.whatsapp.net").is_ok());
 }
 
 #[test]
@@ -57,19 +60,25 @@ fn test_is_ad_logic() {
 
 #[test]
 fn test_legacy_and_agent_jid_parsing() {
-    // Test case 1: Legacy companion device JID (e.g., from an older WhatsApp Web)
-    // This is the primary failing case. The parser incorrectly identifies '.13' as an agent.
-    let legacy_jid_str = format!("1234567890.13@{}", SERVER_JID);
-    let legacy_jid = Jid::from_str(&legacy_jid_str).expect("test JID should be valid");
+    // A dotted number on a phone user is the agent, not a companion device, so
+    // the JID still addresses the primary one. This block asserted the opposite
+    // until the parser was corrected; the rationale for the rule lives at that
+    // decision point, in `parse_jid_scan`.
+    let dotted_jid_str = format!("1234567890.13@{}", SERVER_JID);
+    let dotted_jid = Jid::from_str(&dotted_jid_str).expect("test JID should be valid");
+    assert_eq!(dotted_jid.user, "1234567890", "the user stops at the dot");
+    assert_eq!(dotted_jid.agent, 13, "the dotted number is the agent");
+    assert_eq!(dotted_jid.device, 0, "a device only ever follows a colon");
     assert_eq!(
-        legacy_jid.user, "1234567890",
-        "Legacy JID user part is incorrect"
-    );
-    assert_eq!(legacy_jid.device, 13, "Legacy JID device part should be 13");
-    assert_eq!(legacy_jid.agent, 0, "Legacy JID agent part should be 0");
-    assert_eq!(
-        legacy_jid.server, SERVER_JID,
+        dotted_jid.server, SERVER_JID,
         "Legacy JID server part is incorrect"
+    );
+    // The agent is not rendered on the phone namespace, so this is the same
+    // identity as the bare user and addresses the same device.
+    assert!(!dotted_jid.is_ad(), "no device means not an AD jid");
+    assert_eq!(
+        dotted_jid,
+        Jid::from_str(&format!("1234567890@{SERVER_JID}")).expect("bare user parses")
     );
 
     // Test case 2: Modern companion device JID (for comparison)
@@ -127,7 +136,7 @@ fn test_lid_jid_with_dot_in_user_part() {
     // CRITICAL: Test that to_protocol_address matches WhatsApp Web's format
     // WhatsApp Web uses: {user}[:device]@{server}.0
     // The device is encoded in the name, and device_id is always 0
-    use wa_rs_core::types::jid::JidExt as CoreJidExt;
+    use wacore::types::jid::JidExt as CoreJidExt;
     let protocol_addr = lid_jid.to_protocol_address();
     assert_eq!(
         protocol_addr.name(),

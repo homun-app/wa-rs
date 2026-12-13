@@ -1,28 +1,28 @@
 //! Spam report types and node building.
 
-use crate::StringEnum;
-use wa_rs_binary::builder::NodeBuilder;
-use wa_rs_binary::jid::Jid;
-use wa_rs_binary::node::Node;
+use crate::WireEnum;
+use wacore_binary::Jid;
+use wacore_binary::Node;
+use wacore_binary::builder::NodeBuilder;
 
 /// The type of spam flow indicating the source of the report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, StringEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireEnum)]
 pub enum SpamFlow {
     /// Report triggered from group spam banner
-    #[str = "GroupSpamBannerReport"]
+    #[wire = "GroupSpamBannerReport"]
     GroupSpamBannerReport,
     /// Report triggered from group info screen
-    #[str = "GroupInfoReport"]
+    #[wire = "GroupInfoReport"]
     GroupInfoReport,
     /// Report triggered from message context menu
-    #[string_default]
-    #[str = "MessageMenu"]
+    #[wire_default]
+    #[wire = "MessageMenu"]
     MessageMenu,
     /// Report triggered from contact info screen
-    #[str = "ContactInfo"]
+    #[wire = "ContactInfo"]
     ContactInfo,
     /// Report triggered from status view
-    #[str = "StatusReport"]
+    #[wire = "StatusReport"]
     StatusReport,
 }
 
@@ -134,6 +134,11 @@ mod tests {
             SpamFlow::GroupSpamBannerReport.to_string(),
             "GroupSpamBannerReport"
         );
+        assert_eq!(
+            SpamFlow::GroupSpamBannerReport.as_str(),
+            "GroupSpamBannerReport"
+        );
+        assert_eq!(SpamFlow::ContactInfo.as_str(), "ContactInfo");
         assert_eq!(SpamFlow::default(), SpamFlow::MessageMenu);
     }
 
@@ -149,16 +154,17 @@ mod tests {
         let node = build_spam_list_node(&request);
 
         assert_eq!(node.tag, "spam_list");
-        assert_eq!(
-            node.attrs().optional_string("spam_flow").unwrap(),
-            "MessageMenu"
+        assert!(
+            node.attrs
+                .get("spam_flow")
+                .is_some_and(|v| v == "MessageMenu")
         );
 
         let message = node
             .get_optional_child_by_tag(&["message"])
             .expect("test node child should exist");
-        assert_eq!(message.attrs().optional_string("id").unwrap(), "TEST123");
-        assert_eq!(message.attrs().optional_string("t").unwrap(), "1234567890");
+        assert!(message.attrs.get("id").is_some_and(|v| v == "TEST123"));
+        assert!(message.attrs.get("t").is_some_and(|v| v == "1234567890"));
     }
 
     #[test]
@@ -181,8 +187,8 @@ mod tests {
             .get_optional_child_by_tag(&["raw"])
             .expect("test node child should exist");
 
-        assert_eq!(raw.attrs().optional_string("v").unwrap(), "3");
-        assert_eq!(raw.attrs().optional_string("mediatype").unwrap(), "image");
+        assert!(raw.attrs.get("v").is_some_and(|v| v == "3"));
+        assert!(raw.attrs.get("mediatype").is_some_and(|v| v == "image"));
     }
 
     #[test]
@@ -199,17 +205,16 @@ mod tests {
 
         let node = build_spam_list_node(&request);
 
-        assert_eq!(
-            node.attrs().optional_string("spam_flow").unwrap(),
-            "GroupInfoReport"
+        assert!(
+            node.attrs
+                .get("spam_flow")
+                .is_some_and(|v| v == "GroupInfoReport")
         );
-        assert_eq!(
-            node.attrs().optional_string("jid").unwrap(),
-            "120363025918861132@g.us"
+        assert!(
+            node.attrs
+                .get("jid")
+                .is_some_and(|v| v == "120363025918861132@g.us")
         );
-        assert_eq!(
-            node.attrs().optional_string("subject").unwrap(),
-            "Test Group"
-        );
+        assert!(node.attrs.get("subject").is_some_and(|v| v == "Test Group"));
     }
 }

@@ -16,17 +16,31 @@
 //! </iq>
 //!
 //! <!-- Response -->
-//! <iq from="s.whatsapp.net" id="..." type="result"/>
+//! <iq from="s.whatsapp.net" id="..." type="result">
+//!   <active/>
+//! </iq>
 //! ```
 
+use crate::iq::node::{IqParseError, required_child};
 use crate::iq::spec::IqSpec;
 use crate::request::InfoQuery;
-use wa_rs_binary::builder::NodeBuilder;
-use wa_rs_binary::jid::{Jid, SERVER_JID};
-use wa_rs_binary::node::{Node, NodeContent};
+use wacore_binary::builder::NodeBuilder;
+use wacore_binary::{Jid, Server};
+use wacore_binary::{NodeContent, NodeRef};
 
 /// IQ namespace for passive mode.
 pub const PASSIVE_NAMESPACE: &str = "passive";
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum PassiveModeError {
+    #[error("{0}")]
+    Parse(#[from] IqParseError),
+    #[error("{0}")]
+    Context(#[from] super::contextual::IqResponseError),
+}
+
+debug_as_display!(PassiveModeError);
 
 /// Sets the client's passive/active mode.
 #[derive(Debug, Clone)]
@@ -54,6 +68,7 @@ impl PassiveModeSpec {
 
 impl IqSpec for PassiveModeSpec {
     type Response = ();
+    type Error = PassiveModeError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         let tag = if self.passive { "passive" } else { "active" };
@@ -61,13 +76,39 @@ impl IqSpec for PassiveModeSpec {
 
         InfoQuery::set(
             PASSIVE_NAMESPACE,
-            Jid::new("", SERVER_JID),
+            Jid::new("", Server::Pn),
             Some(NodeContent::Nodes(vec![child_node])),
         )
     }
 
-    fn parse_response(&self, _response: &Node) -> Result<Self::Response, anyhow::Error> {
-        // Passive mode just needs a successful response
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        // WA Web's `ActiveIQResponseSuccess` / `PassiveIQResponseSuccess`: the
+        // answer echoes the requested mode as a child (`<active/>` or
+        // `<passive/>`), and the parser gates on its presence without reading
+        // anything off it (see the generated
+        // `super::join_shapes::PASSIVE_ACTIVE_SUCCESS` /
+        // `PASSIVE_PASSIVE_SUCCESS`). A result without it is not this RPC's
+        // success.
+        let tag = if self.passive { "passive" } else { "active" };
+        required_child(response, tag)?;
+        Ok(())
+    }
+
+    fn uses_contextual_response(&self) -> bool {
+        true
+    }
+
+    fn parse_response_with_context(
+        &self,
+        response: &NodeRef<'_>,
+        request: &NodeRef<'_>,
+    ) -> Result<Self::Response, Self::Error> {
+        use super::contextual::passive::{MakeActiveIQRequestSpec, MakePassiveIQRequestSpec};
+        if self.passive {
+            MakePassiveIQRequestSpec::parse_sent_response(response, request)?;
+        } else {
+            MakeActiveIQRequestSpec::parse_sent_response(response, request)?;
+        }
         Ok(())
     }
 }
@@ -75,6 +116,7 @@ impl IqSpec for PassiveModeSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wacore_binary::Node;
 
     #[test]
     fn test_passive_mode_spec_passive() {
@@ -108,12 +150,48 @@ mod tests {
         }
     }
 
+    /// Locks both mode parsers to the generated shape constants: the answer
+    /// must echo the requested mode child. If the next sync flips the
+    /// constants, the parsers above owe a re-read.
+    #[test]
+    fn test_passive_mode_shapes_match_the_ir_lock() {
+        use crate::iq::join_shapes;
+        assert_eq!(
+            join_shapes::PASSIVE_ACTIVE_SUCCESS,
+            &[("ActiveIQResponseSuccess", &["active"][..])]
+        );
+        assert_eq!(
+            join_shapes::PASSIVE_PASSIVE_SUCCESS,
+            &[("PassiveIQResponseSuccess", &["passive"][..])]
+        );
+    }
+
+    fn result_iq(child_tag: Option<&'static str>) -> Node {
+        let mut iq = NodeBuilder::new("iq").attr("type", "result");
+        if let Some(tag) = child_tag {
+            iq = iq.children([NodeBuilder::new(tag).build()]);
+        }
+        iq.build()
+    }
+
     #[test]
     fn test_passive_mode_spec_parse_response() {
         let spec = PassiveModeSpec::passive();
-        let response = NodeBuilder::new("iq").attr("type", "result").build();
-
-        let result = spec.parse_response(&response);
+        let result = spec.parse_response(&result_iq(Some("passive")).as_node_ref());
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_passive_mode_spec_rejects_result_without_mode_child() {
+        let spec = PassiveModeSpec::passive();
+        let result = spec.parse_response(&result_iq(None).as_node_ref());
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_passive_mode_spec_rejects_wrong_mode_child() {
+        let spec = PassiveModeSpec::passive();
+        let result = spec.parse_response(&result_iq(Some("active")).as_node_ref());
+        assert!(result.is_err());
     }
 }

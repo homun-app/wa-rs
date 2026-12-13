@@ -22,16 +22,87 @@ pub const LIST_16: u8 = 249;
 pub const PACKED_MAX: u8 = 127;
 pub const SINGLE_BYTE_MAX: u16 = 256;
 
-// Include the generated maps from the build script
-include!(concat!(env!("OUT_DIR"), "/token_maps.rs"));
-
-// The lookup functions now use the compile-time maps
-pub fn index_of_single_token(token: &str) -> Option<u8> {
-    SINGLE_BYTE_MAP.get(token).copied()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    Single(u8),
+    Double(u8, u8),
 }
 
-pub fn index_of_double_byte_token(token: &str) -> Option<(u8, u8)> {
-    DOUBLE_BYTE_MAP.get(token).copied()
+include!("token_maps.generated.rs");
+
+/// The table uses open addressing. Keys of up to four bytes match their
+/// padded u32 exactly. Longer keys match a two-load signature and are
+/// compared byte for byte on signature hits. A miss skips the full comparison.
+#[inline]
+pub fn index_of_token(token: &str) -> Option<TokenKind> {
+    lookup_bytes(token.as_bytes())
+}
+
+#[inline(always)]
+fn decode_kind(kind: u16) -> TokenKind {
+    if kind < SINGLE_BYTE_MAX {
+        TokenKind::Single(kind as u8)
+    } else {
+        TokenKind::Double((kind >> 8) as u8 - 1, kind as u8)
+    }
+}
+
+#[inline(always)]
+fn lookup_bytes(key: &[u8]) -> Option<TokenKind> {
+    let len = key.len();
+    if len == 0 || len > MAX_TOKEN_LEN {
+        return None;
+    }
+    // Key derivation must mirror the generator. For len <= 4 the padded
+    // word IS the key (tokens are NUL-free, so padding can't collide with
+    // real bytes) and the meta tag pins the exact length; longer keys match
+    // a signature and byte-verify against the length-prefixed blob. In both
+    // loops 0 marks an empty slot (the generator rejects zero keys), so most
+    // misses stop on the first load, and a false key match — an alias across
+    // the short/long split or a signature collision — just keeps probing:
+    // the real owner may live further down the chain.
+    if len <= 4 {
+        let x = match *key {
+            [a] => a as u32,
+            [a, b] => u32::from_le_bytes([a, b, 0, 0]),
+            [a, b, c] => u32::from_le_bytes([a, b, c, 0]),
+            _ => u32::from_le_bytes([key[0], key[1], key[2], key[3]]),
+        };
+        let mut h = (x.wrapping_mul(TOK_MUL) >> TOK_SHIFT) as usize;
+        loop {
+            let k = TOK_KEYS[h];
+            if k == 0 {
+                return None;
+            }
+            if k == x {
+                let meta = TOK_META[h];
+                if (meta >> 11) as usize == len - 1 {
+                    return Some(decode_kind(meta & 0x7FF));
+                }
+            }
+            h = (h + 1) & TOK_MASK;
+        }
+    }
+    let head = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
+    let tail = u32::from_le_bytes([key[len - 4], key[len - 3], key[len - 2], key[len - 1]]);
+    let x = head.rotate_left(11) ^ tail ^ (len as u32).wrapping_mul(0x9E37_79B1);
+    let mut h = (x.wrapping_mul(TOK_MUL) >> TOK_SHIFT) as usize;
+    loop {
+        let k = TOK_KEYS[h];
+        if k == 0 {
+            return None;
+        }
+        if k == x {
+            let meta = TOK_META[h];
+            if meta >> 11 == 31 {
+                let off = TOK_OFF[h] as usize;
+                if TOK_BLOB[off] as usize == len && &TOK_BLOB[off + 1..off + 1 + len] == key {
+                    return Some(decode_kind(meta & 0x7FF));
+                }
+            }
+        }
+        h = (h + 1) & TOK_MASK;
+    }
 }
 
 pub fn get_single_token(index: u8) -> Option<&'static str> {
@@ -49,98 +120,135 @@ pub fn get_double_token(dict: u8, index: u8) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// Test single byte token lookup round trip
     #[test]
     fn test_single_byte_token_roundtrip() {
-        // Test some known tokens exist and can be retrieved
         for i in 1u8..=235 {
             if let Some(token) = get_single_token(i) {
-                let index = index_of_single_token(token);
-                assert_eq!(
-                    index,
-                    Some(i),
+                let result = index_of_token(token);
+                assert!(
+                    matches!(result, Some(TokenKind::Single(idx)) if idx == i),
                     "Token '{}' at index {} doesn't round-trip",
                     token,
-                    i
+                    i,
                 );
             }
         }
     }
 
-    /// Test double byte token lookup round trip
     #[test]
     fn test_double_byte_token_roundtrip() {
-        // Test dictionary 0-3
         for dict in 0..4u8 {
             for idx in 0..255u8 {
                 if let Some(token) = get_double_token(dict, idx) {
-                    let lookup = index_of_double_byte_token(token);
-                    assert_eq!(
-                        lookup,
-                        Some((dict, idx)),
+                    let result = index_of_token(token);
+                    assert!(
+                        matches!(result, Some(TokenKind::Double(d, i)) if d == dict && i == idx),
                         "Token '{}' at dict {} index {} doesn't round-trip",
                         token,
                         dict,
-                        idx
+                        idx,
                     );
                 }
             }
         }
     }
 
-    /// Test that unknown strings return None for token lookups
     #[test]
     fn test_unknown_string_returns_none() {
-        // Completely random strings shouldn't match any token
-        assert!(index_of_single_token("xyzzy_not_a_token_12345").is_none());
-        assert!(index_of_double_byte_token("xyzzy_not_a_token_12345").is_none());
+        assert!(index_of_token("xyzzy_not_a_token_12345").is_none());
     }
 
-    /// Test boundary token indices
+    #[test]
+    fn test_empty_string_returns_none() {
+        assert!(index_of_token("").is_none());
+    }
+
     #[test]
     fn test_token_boundary_indices() {
-        // Index 0 is an empty string token (LIST_EMPTY is a special tag, not same as token index 0)
         let token_0 = get_single_token(0);
         assert_eq!(token_0, Some(""), "Index 0 should be empty string token");
-
-        // Test known special indices return None for get_single_token
-        // These are reserved for special tags
-        assert!(get_single_token(LIST_8).is_none()); // 248
-        assert!(get_single_token(LIST_16).is_none()); // 249
-        assert!(get_single_token(JID_PAIR).is_none()); // 250
-        assert!(get_single_token(HEX_8).is_none()); // 251
-        assert!(get_single_token(BINARY_8).is_none()); // 252
-        assert!(get_single_token(BINARY_20).is_none()); // 253
-        assert!(get_single_token(BINARY_32).is_none()); // 254
-        assert!(get_single_token(NIBBLE_8).is_none()); // 255
+        assert!(get_single_token(LIST_8).is_none());
+        assert!(get_single_token(LIST_16).is_none());
+        assert!(get_single_token(JID_PAIR).is_none());
+        assert!(get_single_token(HEX_8).is_none());
+        assert!(get_single_token(BINARY_8).is_none());
+        assert!(get_single_token(BINARY_20).is_none());
+        assert!(get_single_token(BINARY_32).is_none());
+        assert!(get_single_token(NIBBLE_8).is_none());
     }
 
-    /// Test strings that almost match tokens but shouldn't be encoded as such
     #[test]
     fn test_almost_matching_strings() {
-        // Get a known token
-        if let Some(token) = get_single_token(1) {
-            // Slightly modify it
-            let modified = format!("{}_modified", token);
-            // Should not match
-            assert!(index_of_single_token(&modified).is_none());
-
-            // With prefix
-            let prefixed = format!("prefix_{}", token);
-            assert!(index_of_single_token(&prefixed).is_none());
-
-            // With suffix
-            let suffixed = format!("{}!", token);
-            assert!(index_of_single_token(&suffixed).is_none());
-        }
+        let token = get_single_token(1).expect("single token at index 1 must exist");
+        assert!(index_of_token(&format!("{}_modified", token)).is_none());
+        assert!(index_of_token(&format!("prefix_{}", token)).is_none());
+        assert!(index_of_token(&format!("{}!", token)).is_none());
     }
 
-    /// Test out of bounds dictionary lookup
     #[test]
     fn test_out_of_bounds_dictionary() {
-        // Dictionary indices 4+ should return None
         assert!(get_double_token(4, 0).is_none());
         assert!(get_double_token(5, 100).is_none());
         assert!(get_double_token(255, 0).is_none());
+    }
+
+    /// Exhaustive equivalence guard: against a reference map built from the token
+    /// tables, every one-byte input and every single-byte mutation (all 256
+    /// values) of every token must resolve to the reference value (the token or
+    /// `None`). Probes the length-bucketed lookup for any discriminator collision
+    /// that would silently map a non-token (a JID/id) onto a token and corrupt the
+    /// wire, and stays durable against future token-set edits.
+    ///
+    /// Ignored under Miri: ~3M lookups (every byte position of every token,
+    /// times 256) is minutes of interpretation for a table probe that holds no
+    /// `unsafe` and no raw pointers, so there is nothing there for the
+    /// interpreter to find.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn lookup_matches_reference_under_byte_mutation() {
+        use std::collections::HashMap;
+
+        let mut reference: HashMap<Vec<u8>, TokenKind> = HashMap::new();
+        for i in 0u8..=235 {
+            if let Some(t) = get_single_token(i) {
+                reference
+                    .entry(t.as_bytes().to_vec())
+                    .or_insert(TokenKind::Single(i));
+            }
+        }
+        for dict in 0..4u8 {
+            for idx in 0..=255u8 {
+                if let Some(t) = get_double_token(dict, idx) {
+                    reference
+                        .entry(t.as_bytes().to_vec())
+                        .or_insert(TokenKind::Double(dict, idx));
+                }
+            }
+        }
+
+        let check = |bytes: &[u8]| {
+            assert_eq!(
+                lookup_bytes(bytes),
+                reference.get(bytes).copied(),
+                "lookup disagrees with reference for {bytes:?}",
+            );
+        };
+
+        for b in 0u8..=255 {
+            check(&[b]);
+        }
+
+        let keys: Vec<Vec<u8>> = reference.keys().cloned().collect();
+        for key in &keys {
+            let mut m = key.clone();
+            for pos in 0..m.len() {
+                let orig = m[pos];
+                for b in 0u8..=255 {
+                    m[pos] = b;
+                    check(&m);
+                }
+                m[pos] = orig;
+            }
+        }
     }
 }

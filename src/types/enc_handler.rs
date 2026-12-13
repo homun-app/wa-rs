@@ -1,12 +1,25 @@
 use crate::client::Client;
 use crate::types::message::MessageInfo;
-use anyhow::Result;
 use std::sync::Arc;
-use wa_rs_binary::node::Node;
+use wacore_binary::Node;
 
-/// Trait for handling custom encrypted message types
-#[async_trait::async_trait]
-pub trait EncHandler: Send + Sync {
+/// Handle custom encrypted payload types registered through the client/bot builder.
+///
+/// Handlers are best-effort application work in detached runtime tasks.
+/// Shutdown does not join or cancel them. An error is logged; it does not
+/// trigger a built-in retry, nack or transport ack. For a custom-only envelope,
+/// the handler owns the response. Mixed envelopes may still be acknowledged
+/// by the built-in payload path. This is not an inbound durability hook and
+/// completion is not part of the plugin host's tracked-task drain.
+///
+/// Mirrors the wasm-portability convention of the sibling extension points
+/// (EventHandler, SendContextResolver): the `MaybeSendSync` supertrait keeps the
+/// `Send + Sync` requirement on native (the client stores `Arc<dyn EncHandler>`
+/// across receive lanes) while dropping it on wasm32, where the client is `!Send`
+/// and a handler may hold `!Send` JS handles.
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub trait EncHandler: wacore::sync_marker::MaybeSendSync {
     /// Handle an encrypted node of a specific type
     ///
     /// # Arguments
@@ -16,18 +29,23 @@ pub trait EncHandler: Send + Sync {
     ///
     /// # Returns
     /// * `Ok(())` if the message was handled successfully
-    /// * `Err(anyhow::Error)` if handling failed
-    async fn handle(&self, client: Arc<Client>, enc_node: &Node, info: &MessageInfo) -> Result<()>;
+    /// * `Err(...)` if handling failed
+    async fn handle(
+        &self,
+        client: Arc<Client>,
+        enc_node: &Node,
+        info: &MessageInfo,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TokioRuntime;
     use crate::types::message::MessageInfo;
-    use anyhow::Result;
+    use async_lock::Mutex;
     use std::sync::Arc;
-    use tokio::sync::Mutex;
-    use wa_rs_binary::node::Node;
+    use wacore_binary::Node;
 
     /// Mock handler for testing custom enc types
     #[derive(Debug)]
@@ -47,13 +65,14 @@ mod tests {
     impl EncHandler for MockEncHandler {
         async fn handle(
             &self,
-            _client: Arc<crate::client::Client>,
+            _client: Arc<Client>,
             enc_node: &Node,
             _info: &MessageInfo,
-        ) -> Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let enc_type = enc_node
                 .attrs()
                 .optional_string("type")
+                .as_deref()
                 .unwrap_or("unknown")
                 .to_string();
             self.calls.lock().await.push(enc_type);
@@ -71,19 +90,26 @@ mod tests {
         // Build bot with custom handler and in-memory DB
         let backend = crate::test_utils::create_test_backend().await;
 
-        let transport = wa_rs_tokio_transport::TokioWebSocketTransportFactory::new();
-        let http_client = wa_rs_ureq_http::UreqHttpClient::new();
+        let transport = whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory::new();
+        let http_client = whatsapp_rust_ureq_http_client::UreqHttpClient::new();
         let bot = Bot::builder()
-            .with_backend(backend)
+            .with_backend_arc(backend)
             .with_transport_factory(transport)
             .with_http_client(http_client)
             .with_enc_handler("frskmsg", mock_handler)
+            .with_runtime(TokioRuntime)
             .build()
             .await
             .expect("Failed to build bot");
 
         // Verify handler was registered
-        assert!(bot.client().custom_enc_handlers.contains_key("frskmsg"));
+        assert!(
+            bot.client()
+                .custom_enc_handlers
+                .as_ref()
+                .unwrap()
+                .contains_key("frskmsg")
+        );
     }
 
     #[tokio::test]
@@ -96,22 +122,25 @@ mod tests {
         // Build bot with in-memory DB
         let backend = crate::test_utils::create_test_backend().await;
 
-        let transport = wa_rs_tokio_transport::TokioWebSocketTransportFactory::new();
-        let http_client = wa_rs_ureq_http::UreqHttpClient::new();
+        let transport = whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory::new();
+        let http_client = whatsapp_rust_ureq_http_client::UreqHttpClient::new();
         let bot = Bot::builder()
-            .with_backend(backend)
+            .with_backend_arc(backend)
             .with_transport_factory(transport)
             .with_http_client(http_client)
             .with_enc_handler("frskmsg", handler1)
             .with_enc_handler("customtype", handler2)
+            .with_runtime(TokioRuntime)
             .build()
             .await
             .expect("Failed to build bot");
 
         // Verify both handlers were registered
-        assert!(bot.client().custom_enc_handlers.contains_key("frskmsg"));
-        assert!(bot.client().custom_enc_handlers.contains_key("customtype"));
-        assert_eq!(bot.client().custom_enc_handlers.len(), 2);
+        let client = bot.client();
+        let handlers = client.custom_enc_handlers.as_ref().unwrap();
+        assert!(handlers.contains_key("frskmsg"));
+        assert!(handlers.contains_key("customtype"));
+        assert_eq!(handlers.len(), 2);
     }
 
     #[tokio::test]
@@ -121,17 +150,18 @@ mod tests {
         // Build bot without custom handlers but with in-memory DB
         let backend = crate::test_utils::create_test_backend().await;
 
-        let transport = wa_rs_tokio_transport::TokioWebSocketTransportFactory::new();
-        let http_client = wa_rs_ureq_http::UreqHttpClient::new();
+        let transport = whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory::new();
+        let http_client = whatsapp_rust_ureq_http_client::UreqHttpClient::new();
         let bot = Bot::builder()
-            .with_backend(backend)
+            .with_backend_arc(backend)
             .with_transport_factory(transport)
             .with_http_client(http_client)
+            .with_runtime(TokioRuntime)
             .build()
             .await
             .expect("Failed to build bot");
 
-        // Verify no custom handlers are registered
-        assert_eq!(bot.client().custom_enc_handlers.len(), 0);
+        // Keep the hot-path map unallocated when no extension uses it.
+        assert!(bot.client().custom_enc_handlers.as_ref().is_none());
     }
 }

@@ -1,116 +1,122 @@
-//
-// Copyright 2020-2021 Signal Messenger, LLC.
-// SPDX-License-Identifier: AGPL-3.0-only
-//
-
-use std::panic::UnwindSafe;
-
-use crate::{
-    core::{
-        ProtocolAddress,
-        curve::{CurveError, KeyType},
-    },
-    protocol::CiphertextMessageType,
-};
-use displaydoc::Display;
-use thiserror::Error;
-
-pub type Result<T> = std::result::Result<T, SignalProtocolError>;
-
-#[derive(Debug, Display, Error)]
+// SPDX-License-Identifier: MIT
+use super::{CiphertextMessageType, ProtocolAddress};
+pub type Result<T> = core::result::Result<T, SignalProtocolError>;
+#[derive(thiserror::Error)]
 pub enum SignalProtocolError {
-    /// invalid argument: {0}
+    #[error("invalid argument")]
     InvalidArgument(String),
-    /// invalid state for call to {0} to succeed: {1}
+    #[error("invalid state in {0}")]
     InvalidState(&'static str, String),
-
-    /// protobuf encoding was invalid
-    InvalidProtobufEncoding,
-
-    /// ciphertext serialized bytes were too short <{0}>
-    CiphertextMessageTooShort(usize),
-    /// ciphertext version was too old <{0}>
-    LegacyCiphertextVersion(u8),
-    /// ciphertext version was unrecognized <{0}>
-    UnrecognizedCiphertextVersion(u8),
-    /// unrecognized message version <{0}>
-    UnrecognizedMessageVersion(u32),
-
-    /// fingerprint version number mismatch them {0} us {1}
-    FingerprintVersionMismatch(u32, u32),
-    /// fingerprint parsing error
-    FingerprintParsingError,
-
-    /// no key type identifier
-    NoKeyTypeIdentifier,
-    /// bad key type <{0:#04x}>
-    BadKeyType(u8),
-    /// bad key length <{1}> for key with type <{0}>
-    BadKeyLength(KeyType, usize),
-
-    /// invalid signature detected
-    SignatureValidationFailed,
-
-    /// untrusted identity for address {0}
-    UntrustedIdentity(ProtocolAddress),
-
-    /// invalid prekey identifier
-    InvalidPreKeyId,
-    /// invalid signed prekey identifier
-    InvalidSignedPreKeyId,
-
-    /// invalid MAC key length <{0}>
-    InvalidMacKeyLength(usize),
-
-    /// no sender key state: {0}
-    NoSenderKeyState(String),
-
-    /// session with {0} not found
-    SessionNotFound(ProtocolAddress),
-    /// invalid session: {0}
-    InvalidSessionStructure(&'static str),
-    /// invalid sender key session
-    InvalidSenderKeySession,
-    /// session for {0} has invalid registration ID {1:X}
-    InvalidRegistrationId(ProtocolAddress, u32),
-
-    /// message with old counter {0} / {1}
-    DuplicatedMessage(u32, u32),
-    /// invalid {0:?} message: {1}
-    InvalidMessage(CiphertextMessageType, &'static str),
-
-    /// error while invoking an ffi callback: {0}
-    FfiBindingError(String),
-    /// error in method call '{0}': {1}
-    ApplicationCallbackError(
+    #[error("backend error in {0}")]
+    BackendError(
         &'static str,
-        #[source] Box<dyn std::error::Error + Send + Sync + UnwindSafe + 'static>,
+        #[source] Box<dyn std::error::Error + Send + Sync>,
     ),
-
-    /// invalid sealed sender message: {0}
+    #[error("invalid protobuf encoding")]
+    InvalidProtobufEncoding,
+    #[error("invalid persisted session")]
+    InvalidSessionStructure(String),
+    #[error("unknown prekey")]
+    InvalidPreKeyId,
+    #[error("unknown signed prekey")]
+    InvalidSignedPreKeyId,
+    #[error("unknown kyber prekey")]
+    InvalidKyberPreKeyId,
+    #[error("no session for {}", .0.observe())]
+    SessionNotFound(Box<ProtocolAddress>),
+    #[error("untrusted identity {}", .0.observe())]
+    UntrustedIdentity(Box<ProtocolAddress>),
+    #[error("authentication failed for {0:?}")]
+    BadMac(CiphertextMessageType),
+    #[error("invalid {0:?}: {1}")]
+    InvalidMessage(CiphertextMessageType, &'static str),
+    #[error("duplicate message, chain {0}, counter {1}")]
+    DuplicatedMessage(u32, u32),
+    #[error("sender key state missing")]
+    NoSenderKeyState(String),
+    #[error("invalid sender key session")]
+    InvalidSenderKeySession,
+    #[error("invalid signature")]
+    SignatureValidationFailed,
+    #[error("key agreement failed: {0}")]
+    KeyAgreementFailed(crate::crypto::CryptoProviderError),
+    #[error("ciphertext too short: {0}")]
+    CiphertextMessageTooShort(usize),
+    #[error("legacy ciphertext version {0}")]
+    LegacyCiphertextVersion(u8),
+    #[error("unrecognized ciphertext version {0}")]
+    UnrecognizedCiphertextVersion(u8),
+    #[error("unrecognized message version {0}")]
+    UnrecognizedMessageVersion(u32),
+    #[error(transparent)]
+    Curve(#[from] crate::core::CurveError),
+    #[error(transparent)]
+    Crypto(#[from] crate::crypto::CryptoProviderError),
+    #[error(transparent)]
+    Engine(#[from] crate::engine::Error),
+    #[error("ffi callback error")]
+    FfiBindingError(String),
+    #[error("invalid sealed sender message")]
     InvalidSealedSenderMessage(String),
-    /// unknown sealed sender message version {0}
-    UnknownSealedSenderVersion(u8),
-    /// self send of a sealed sender message
-    SealedSenderSelfSend,
+    #[error("callback {0} failed")]
+    ApplicationCallbackError(&'static str, Box<dyn std::error::Error + Send + Sync>),
 }
-
-impl SignalProtocolError {
-    /// Convenience factory for [`SignalProtocolError::ApplicationCallbackError`].
-    #[inline]
-    pub fn for_application_callback<E: std::error::Error + Send + Sync + UnwindSafe + 'static>(
-        method: &'static str,
-    ) -> impl FnOnce(E) -> Self {
-        move |error| Self::ApplicationCallbackError(method, Box::new(error))
+pub(crate) fn message_error(
+    error: crate::engine::Error,
+    kind: CiphertextMessageType,
+    chain: u32,
+    counter: u32,
+) -> SignalProtocolError {
+    use crate::engine::Error as E;
+    match error {
+        E::Authentication => {
+            log::warn!("MAC verification failed");
+            SignalProtocolError::BadMac(kind)
+        }
+        E::Duplicate => SignalProtocolError::DuplicatedMessage(chain, counter),
+        E::ClosedChain => {
+            SignalProtocolError::InvalidSessionStructure("receiver chain is closed".into())
+        }
+        E::FutureMessage => {
+            SignalProtocolError::InvalidMessage(kind, "message counter exceeds future limit")
+        }
+        E::InvalidCiphertext => {
+            SignalProtocolError::InvalidMessage(kind, "invalid ciphertext padding")
+        }
+        E::Crypto => SignalProtocolError::Crypto(crate::crypto::CryptoProviderError::BackendFailed),
+        E::Encoding(_) => SignalProtocolError::InvalidProtobufEncoding,
+        E::Version => SignalProtocolError::UnrecognizedMessageVersion(3),
+        E::NonCanonicalBaseKey => {
+            SignalProtocolError::InvalidMessage(kind, "non-canonical base key")
+        }
+        error => error.into(),
     }
 }
 
-impl From<CurveError> for SignalProtocolError {
-    fn from(e: CurveError) -> Self {
-        match e {
-            CurveError::NoKeyTypeIdentifier => Self::NoKeyTypeIdentifier,
-            CurveError::BadKeyType(raw) => Self::BadKeyType(raw),
-            CurveError::BadKeyLength(key_type, len) => Self::BadKeyLength(key_type, len),
-        }
+impl SignalProtocolError {
+    pub fn is_stored_session_corruption(&self) -> bool {
+        matches!(self, Self::InvalidSessionStructure(reason) if reason != "receiver chain is closed")
+    }
+}
+
+impl core::fmt::Debug for SignalProtocolError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(self, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn protocol_errors_do_not_inflate_every_result_and_async_frame() {
+        assert!(
+            size_of::<SignalProtocolError>() <= 48,
+            "protocol errors occupy {} bytes",
+            size_of::<SignalProtocolError>()
+        );
+        assert!(size_of::<Result<()>>() <= 48);
     }
 }

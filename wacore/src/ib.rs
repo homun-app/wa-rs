@@ -2,16 +2,17 @@
 //!
 //! Wire format: `<ib><unified_session id="..."/></ib>`
 
-use crate::protocol::ProtocolNode;
-use anyhow::Result;
-use wa_rs_binary::builder::NodeBuilder;
-use wa_rs_binary::node::Node;
+use crate::protocol::{ProtocolNode, ProtocolNodeError};
+use wacore_binary::builder::NodeBuilder;
+use wacore_binary::{Node, NodeRef};
 
 /// Unified session telemetry node.
 ///
 /// Session ID formula: `(now_ms + server_offset_ms + 3_DAYS_MS) % 7_DAYS_MS`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(tag = "unified_session")]
 pub struct UnifiedSession {
+    #[attr(name = "id")]
     pub id: String,
 }
 
@@ -22,45 +23,26 @@ impl UnifiedSession {
 
     /// Calculate session ID from server time offset.
     pub fn calculate_id(server_time_offset_ms: i64) -> String {
+        Self::calculate_id_at(server_time_offset_ms, crate::time::now_millis())
+    }
+
+    pub fn calculate_id_at(server_time_offset_ms: i64, now: i64) -> String {
         const DAY_MS: i64 = 24 * 60 * 60 * 1000;
         const WEEK_MS: i64 = 7 * DAY_MS;
         const OFFSET_MS: i64 = 3 * DAY_MS;
-
-        let now = chrono::Utc::now().timestamp_millis();
-        let adjusted_now = now + server_time_offset_ms;
-        let id = (adjusted_now + OFFSET_MS) % WEEK_MS;
-        id.to_string()
+        match now
+            .checked_add(server_time_offset_ms)
+            .and_then(|time| time.checked_add(OFFSET_MS))
+        {
+            Some(time) => (time % WEEK_MS).to_string(),
+            None => ((i128::from(now) + i128::from(server_time_offset_ms) + i128::from(OFFSET_MS))
+                % i128::from(WEEK_MS))
+            .to_string(),
+        }
     }
 
     pub fn from_offset(server_time_offset_ms: i64) -> Self {
         Self::new(Self::calculate_id(server_time_offset_ms))
-    }
-}
-
-impl ProtocolNode for UnifiedSession {
-    fn tag(&self) -> &'static str {
-        "unified_session"
-    }
-
-    fn into_node(self) -> Node {
-        NodeBuilder::new("unified_session")
-            .attr("id", self.id)
-            .build()
-    }
-
-    fn try_from_node(node: &Node) -> Result<Self> {
-        if node.tag != "unified_session" {
-            return Err(anyhow::anyhow!(
-                "expected <unified_session>, got <{}>",
-                node.tag
-            ));
-        }
-        let id = node
-            .attrs
-            .get("id")
-            .map(|v| v.to_string_value())
-            .unwrap_or_default();
-        Ok(Self { id })
     }
 }
 
@@ -92,7 +74,18 @@ impl IbStanza {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum IbParseError {
+    #[error("{0}")]
+    Node(#[from] ProtocolNodeError),
+    #[error("unknown or missing <ib> content")]
+    MissingContent,
+}
+
 impl ProtocolNode for IbStanza {
+    type Error = IbParseError;
+
     fn tag(&self) -> &'static str {
         "ib"
     }
@@ -103,20 +96,26 @@ impl ProtocolNode for IbStanza {
             .build()
     }
 
-    fn try_from_node(node: &Node) -> Result<Self> {
+    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
         if node.tag != "ib" {
-            return Err(anyhow::anyhow!("expected <ib>, got <{}>", node.tag));
+            return Err(ProtocolNodeError::UnexpectedTag {
+                expected: "ib",
+                actual: node.tag.as_ref().to_owned(),
+            }
+            .into());
         }
 
         if let Some(children) = node.children() {
             for child in children {
                 if child.tag == "unified_session" {
-                    return Ok(Self::unified_session(UnifiedSession::try_from_node(child)?));
+                    return Ok(Self::unified_session(UnifiedSession::try_from_node_ref(
+                        child,
+                    )?));
                 }
             }
         }
 
-        Err(anyhow::anyhow!("unknown or missing <ib> content"))
+        Err(IbParseError::MissingContent)
     }
 }
 
@@ -125,15 +124,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ib_parser_reports_missing_or_invalid_content() {
+        let empty = NodeBuilder::new("ib").build();
+        assert!(matches!(
+            IbStanza::try_from_node(&empty),
+            Err(IbParseError::MissingContent)
+        ));
+        let invalid = NodeBuilder::new("ib")
+            .children([NodeBuilder::new("unified_session").build()])
+            .build();
+        assert!(matches!(
+            IbStanza::try_from_node(&invalid),
+            Err(IbParseError::Node(ProtocolNodeError::Binary(_)))
+        ));
+    }
+
+    #[test]
     fn test_unified_session_into_node() {
         let session = UnifiedSession::new("123456789");
         let node = session.into_node();
 
         assert_eq!(node.tag, "unified_session");
-        assert_eq!(
-            node.attrs.get("id").and_then(|v| v.as_str()),
-            Some("123456789")
-        );
+        assert!(node.attrs.get("id").is_some_and(|v| v == "123456789"));
     }
 
     #[test]
@@ -155,9 +167,11 @@ mod tests {
         let children = node.children().unwrap();
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].tag, "unified_session");
-        assert_eq!(
-            children[0].attrs.get("id").and_then(|v| v.as_str()),
-            Some("123456789")
+        assert!(
+            children[0]
+                .attrs
+                .get("id")
+                .is_some_and(|v| v == "123456789")
         );
     }
 

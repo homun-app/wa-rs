@@ -16,25 +16,96 @@
 //! </iq>
 //! ```
 
+use crate::WireEnum;
 use crate::iq::spec::IqSpec;
 use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
-use anyhow::anyhow;
-use wa_rs_binary::builder::NodeBuilder;
-use wa_rs_binary::jid::{Jid, SERVER_JID};
-use wa_rs_binary::node::{Node, NodeContent};
+use wacore_binary::builder::NodeBuilder;
+use wacore_binary::{Jid, Server};
+use wacore_binary::{Node, NodeContent, NodeRef};
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum MediaConnParseError {
+    #[error("expected <{expected}>, got <{actual}>")]
+    UnexpectedTag {
+        expected: &'static str,
+        actual: String,
+    },
+    #[error("missing hostname attribute")]
+    MissingHostname,
+    #[error("missing auth attribute")]
+    MissingAuth,
+    #[error("Missing media_conn node in response")]
+    MissingResponseNode,
+    #[error("Missing 'auth' attribute in media_conn response")]
+    MissingResponseAuth,
+}
+
+debug_as_display!(MediaConnParseError);
+
+/// Media host classification. Unrecognized wire values remain available in
+/// [`HostType::Other`]; future releases may recognize additional classifications.
+///
+/// ```
+/// use wacore::iq::mediaconn::HostType;
+/// let host_type = HostType::from("future-host");
+/// assert_eq!(host_type.as_str(), "future-host");
+/// match host_type {
+///     HostType::Other(value) => assert_eq!(value, "future-host"),
+///     _ => panic!("unexpected classification"),
+/// }
+/// ```
+/// An exhaustive downstream match would prevent recognizing new host types:
+/// ```compile_fail
+/// use wacore::iq::mediaconn::HostType;
+/// fn exhaustive(host: HostType) {
+///     match host {
+///         HostType::Primary | HostType::Fallback | HostType::Other(_) => {}
+///     }
+/// }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, WireEnum)]
+#[non_exhaustive]
+pub enum HostType {
+    #[wire = "primary"]
+    #[wire_default]
+    Primary,
+    #[wire = "fallback"]
+    Fallback,
+    #[wire_fallback]
+    Other(String),
+}
 
 /// Media connection host information.
+///
+/// Hosts are sorted primary-first by `MediaConnSpec::parse_response`.
+/// WA Web: `mapParsedMediaConn` categorizes hosts as `"primary"` or `"fallback"`.
 #[derive(Debug, Clone)]
 pub struct MediaConnHost {
     pub hostname: String,
+    /// Determines retry order: primary hosts are tried first.
+    pub host_type: HostType,
+    /// Fallback hostname to try if this host fails.
+    pub fallback_hostname: Option<String>,
+}
+
+impl MediaConnHost {
+    /// Create a host with just a hostname (defaults to primary, no fallback).
+    pub fn new(hostname: String) -> Self {
+        Self {
+            hostname,
+            host_type: HostType::Primary,
+            fallback_hostname: None,
+        }
+    }
 }
 
 /// Extended media connection host with all attributes (for server-side responses).
 #[derive(Debug, Clone)]
 pub struct MediaConnHostExtended {
     pub hostname: String,
-    pub host_type: String, // "primary" or "fallback"
+    pub host_type: HostType,
     pub fallback_hostname: Option<String>,
     pub ip4: Option<String>,
     pub ip6: Option<String>,
@@ -48,7 +119,7 @@ pub struct MediaConnHostExtended {
 
 impl MediaConnHostExtended {
     /// Create a simple host (for fallback hosts).
-    pub fn simple(hostname: String, host_type: String) -> Self {
+    pub fn simple(hostname: String, host_type: HostType) -> Self {
         Self {
             hostname,
             host_type,
@@ -75,12 +146,12 @@ impl MediaConnHostExtended {
     ) -> Self {
         Self {
             hostname,
-            host_type: "primary".to_string(),
+            host_type: HostType::Primary,
             fallback_hostname: Some(fallback_hostname),
-            ip4: Some(ip4.clone()),
-            ip6: Some(ip6.clone()),
-            fallback_ip4: Some(ip4),
-            fallback_ip6: Some(ip6),
+            fallback_ip4: Some(ip4.clone()),
+            fallback_ip6: Some(ip6.clone()),
+            ip4: Some(ip4),
+            ip6: Some(ip6),
             upload: true,
             download: true,
             download_categories,
@@ -90,6 +161,8 @@ impl MediaConnHostExtended {
 }
 
 impl ProtocolNode for MediaConnHostExtended {
+    type Error = MediaConnParseError;
+
     fn tag(&self) -> &'static str {
         "host"
     }
@@ -97,7 +170,7 @@ impl ProtocolNode for MediaConnHostExtended {
     fn into_node(self) -> Node {
         let mut builder = NodeBuilder::new("host")
             .attr("hostname", &self.hostname)
-            .attr("type", &self.host_type);
+            .attr("type", self.host_type.as_str());
 
         if let Some(ref fallback_hostname) = self.fallback_hostname {
             builder = builder.attr("fallback_hostname", fallback_hostname);
@@ -127,14 +200,14 @@ impl ProtocolNode for MediaConnHostExtended {
             let download_cat_nodes: Vec<Node> = self
                 .download_categories
                 .iter()
-                .map(|cat| NodeBuilder::new(cat).build())
+                .map(|cat| NodeBuilder::new_dynamic(cat.clone()).build())
                 .collect();
 
             // Build download buckets
             let download_bucket_nodes: Vec<Node> = self
                 .download_buckets
                 .iter()
-                .map(|bucket| NodeBuilder::new(bucket).build())
+                .map(|bucket| NodeBuilder::new_dynamic(bucket.clone()).build())
                 .collect();
 
             children.push(
@@ -159,56 +232,66 @@ impl ProtocolNode for MediaConnHostExtended {
         builder.build()
     }
 
-    fn try_from_node(node: &Node) -> Result<Self, anyhow::Error> {
+    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
         if node.tag != "host" {
-            return Err(anyhow!("expected <host>, got <{}>", node.tag));
+            return Err(MediaConnParseError::UnexpectedTag {
+                expected: "host",
+                actual: node.tag.to_string(),
+            });
         }
 
         let mut attrs = node.attrs();
         let hostname = attrs
             .optional_string("hostname")
-            .ok_or_else(|| anyhow!("missing hostname attribute"))?
-            .to_string();
+            .ok_or(MediaConnParseError::MissingHostname)?
+            .into_owned();
         let host_type = attrs
             .optional_string("type")
-            .unwrap_or("primary")
-            .to_string();
+            .map(|s| HostType::from(s.as_ref()))
+            .unwrap_or(HostType::Primary);
 
         Ok(Self {
             hostname,
             host_type,
-            fallback_hostname: attrs.optional_string("fallback_hostname").map(String::from),
-            ip4: attrs.optional_string("ip4").map(String::from),
-            ip6: attrs.optional_string("ip6").map(String::from),
-            fallback_ip4: attrs.optional_string("fallback_ip4").map(String::from),
-            fallback_ip6: attrs.optional_string("fallback_ip6").map(String::from),
+            fallback_hostname: attrs
+                .optional_string("fallback_hostname")
+                .map(|s| s.into_owned()),
+            ip4: attrs.optional_string("ip4").map(|s| s.into_owned()),
+            ip6: attrs.optional_string("ip6").map(|s| s.into_owned()),
+            fallback_ip4: attrs
+                .optional_string("fallback_ip4")
+                .map(|s| s.into_owned()),
+            fallback_ip6: attrs
+                .optional_string("fallback_ip6")
+                .map(|s| s.into_owned()),
             upload: node.get_optional_child("upload").is_some(),
             download: node.get_optional_child("download").is_some(),
             download_categories: node
                 .get_optional_child("download")
                 .and_then(|d| d.children())
-                .map(|children| children.iter().map(|c| c.tag.clone()).collect())
+                .map(|children| children.iter().map(|c| c.tag.to_string()).collect())
                 .unwrap_or_default(),
             download_buckets: node
                 .get_optional_child("download_buckets")
                 .and_then(|d| d.children())
-                .map(|children| children.iter().map(|c| c.tag.clone()).collect())
+                .map(|children| children.iter().map(|c| c.tag.to_string()).collect())
                 .unwrap_or_default(),
         })
     }
 }
 
 /// Media connection response containing auth token and hosts.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MediaConnResponse {
     pub auth: String,
     pub ttl: u64,
+    pub auth_ttl: Option<u64>,
     pub max_buckets: Option<u64>,
     pub hosts: Vec<MediaConnHost>,
 }
 
 /// Extended media connection response with all server-side attributes.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MediaConnResponseExtended {
     pub auth: String,
     pub ttl: u64,
@@ -217,6 +300,32 @@ pub struct MediaConnResponseExtended {
     pub ip_token: Option<String>,
     pub set_ip_token: Option<u64>,
     pub hosts: Vec<MediaConnHostExtended>,
+}
+
+impl std::fmt::Debug for MediaConnResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaConnResponse")
+            .field("auth", &"[REDACTED]")
+            .field("ttl", &self.ttl)
+            .field("auth_ttl", &self.auth_ttl)
+            .field("max_buckets", &self.max_buckets)
+            .field("hosts", &self.hosts)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for MediaConnResponseExtended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaConnResponseExtended")
+            .field("auth", &"[REDACTED]")
+            .field("ttl", &self.ttl)
+            .field("auth_ttl", &self.auth_ttl)
+            .field("max_buckets", &self.max_buckets)
+            .field("ip_token", &self.ip_token.as_ref().map(|_| "[REDACTED]"))
+            .field("set_ip_token", &self.set_ip_token)
+            .field("hosts", &self.hosts)
+            .finish()
+    }
 }
 
 impl MediaConnResponseExtended {
@@ -235,6 +344,8 @@ impl MediaConnResponseExtended {
 }
 
 impl ProtocolNode for MediaConnResponseExtended {
+    type Error = MediaConnParseError;
+
     fn tag(&self) -> &'static str {
         "media_conn"
     }
@@ -242,19 +353,19 @@ impl ProtocolNode for MediaConnResponseExtended {
     fn into_node(self) -> Node {
         let mut builder = NodeBuilder::new("media_conn")
             .attr("auth", &self.auth)
-            .attr("ttl", self.ttl.to_string());
+            .attr("ttl", self.ttl);
 
         if let Some(auth_ttl) = self.auth_ttl {
-            builder = builder.attr("auth_ttl", auth_ttl.to_string());
+            builder = builder.attr("auth_ttl", auth_ttl);
         }
         if let Some(max_buckets) = self.max_buckets {
-            builder = builder.attr("max_buckets", max_buckets.to_string());
+            builder = builder.attr("max_buckets", max_buckets);
         }
         if let Some(ref ip_token) = self.ip_token {
             builder = builder.attr("ip_token", ip_token);
         }
         if let Some(set_ip_token) = self.set_ip_token {
-            builder = builder.attr("set_ip_token", set_ip_token.to_string());
+            builder = builder.attr("set_ip_token", set_ip_token);
         }
 
         let host_nodes: Vec<Node> = self.hosts.into_iter().map(|h| h.into_node()).collect();
@@ -263,26 +374,29 @@ impl ProtocolNode for MediaConnResponseExtended {
         builder.build()
     }
 
-    fn try_from_node(node: &Node) -> Result<Self, anyhow::Error> {
+    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
         if node.tag != "media_conn" {
-            return Err(anyhow!("expected <media_conn>, got <{}>", node.tag));
+            return Err(MediaConnParseError::UnexpectedTag {
+                expected: "media_conn",
+                actual: node.tag.to_string(),
+            });
         }
 
         let mut attrs = node.attrs();
         let auth = attrs
             .optional_string("auth")
-            .ok_or_else(|| anyhow!("missing auth attribute"))?
-            .to_string();
+            .ok_or(MediaConnParseError::MissingAuth)?
+            .into_owned();
         let ttl = attrs.optional_u64("ttl").unwrap_or(0);
         let auth_ttl = attrs.optional_u64("auth_ttl");
         let max_buckets = attrs.optional_u64("max_buckets");
-        let ip_token = attrs.optional_string("ip_token").map(String::from);
+        let ip_token = attrs.optional_string("ip_token").map(|s| s.into_owned());
         let set_ip_token = attrs.optional_u64("set_ip_token");
 
-        let mut hosts = Vec::new();
-        for host_node in node.get_children_by_tag("host") {
-            hosts.push(MediaConnHostExtended::try_from_node(host_node)?);
-        }
+        let hosts = node
+            .get_children_by_tag("host")
+            .map(MediaConnHostExtended::try_from_node_ref)
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
             auth,
@@ -308,43 +422,57 @@ impl MediaConnSpec {
 
 impl IqSpec for MediaConnSpec {
     type Response = MediaConnResponse;
+    type Error = MediaConnParseError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         let media_conn_node = NodeBuilder::new("media_conn").build();
 
         InfoQuery::set(
             "w:m",
-            Jid::new("", SERVER_JID),
+            Jid::new("", Server::Pn),
             Some(NodeContent::Nodes(vec![media_conn_node])),
         )
     }
 
-    fn parse_response(&self, response: &Node) -> Result<Self::Response, anyhow::Error> {
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         let media_conn_node = response
             .get_optional_child("media_conn")
-            .ok_or_else(|| anyhow!("Missing media_conn node in response"))?;
+            .ok_or(MediaConnParseError::MissingResponseNode)?;
 
         let mut attrs = media_conn_node.attrs();
         let auth = attrs
             .optional_string("auth")
-            .ok_or_else(|| anyhow!("Missing 'auth' attribute in media_conn response"))?
+            .ok_or(MediaConnParseError::MissingResponseAuth)?
             .to_string();
         let ttl = attrs.optional_u64("ttl").unwrap_or(0);
+        let auth_ttl = attrs.optional_u64("auth_ttl");
         let max_buckets = attrs.optional_u64("max_buckets");
 
-        let mut hosts = Vec::new();
-        for host_node in media_conn_node.get_children_by_tag("host") {
-            let hostname = host_node
-                .attrs()
-                .optional_string("hostname")
-                .ok_or_else(|| anyhow!("Missing 'hostname' attribute in host node"))?
-                .to_string();
-            hosts.push(MediaConnHost { hostname });
-        }
+        // Parse extended host info (type, fallback) and map to MediaConnHost.
+        // Sort: primary hosts first, fallback hosts second (matches WA Web's mapParsedMediaConn).
+        let mut hosts: Vec<MediaConnHost> = media_conn_node
+            .get_children_by_tag("host")
+            .filter_map(|host_node| {
+                let ext = MediaConnHostExtended::try_from_node_ref(host_node).ok()?;
+                Some(MediaConnHost {
+                    hostname: ext.hostname,
+                    host_type: ext.host_type,
+                    fallback_hostname: ext.fallback_hostname,
+                })
+            })
+            .collect();
+        hosts.sort_by_key(|h| {
+            if h.host_type == HostType::Primary {
+                0
+            } else {
+                1
+            }
+        });
 
         Ok(MediaConnResponse {
             auth,
             ttl,
+            auth_ttl,
             max_buckets,
             hosts,
         })
@@ -354,6 +482,38 @@ impl IqSpec for MediaConnSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_debug_redacts_tokens_in_nested_objects() {
+        let response = MediaConnResponse {
+            auth: "synthetic-auth-secret".into(),
+            ttl: 3600,
+            auth_ttl: Some(1800),
+            max_buckets: Some(12),
+            hosts: vec![MediaConnHost::new("cdn.example.com".into())],
+        };
+        let extended = MediaConnResponseExtended {
+            auth: "synthetic-auth-secret".into(),
+            ttl: 3600,
+            auth_ttl: Some(1800),
+            max_buckets: Some(12),
+            ip_token: Some("synthetic-ip-secret".into()),
+            set_ip_token: Some(1),
+            hosts: vec![MediaConnHostExtended::simple(
+                "cdn.example.com".into(),
+                HostType::Primary,
+            )],
+        };
+        let nested = Some((&response, vec![&extended]));
+        for rendered in [format!("{nested:?}"), format!("{nested:#?}")] {
+            assert!(!rendered.contains("synthetic-"), "{rendered}");
+            assert!(rendered.contains("cdn.example.com"), "{rendered}");
+            assert!(rendered.contains("3600"), "{rendered}");
+            assert!(rendered.contains("1800"), "{rendered}");
+        }
+        assert_eq!(response.auth, "synthetic-auth-secret");
+        assert_eq!(extended.ip_token.as_deref(), Some("synthetic-ip-secret"));
+    }
 
     #[test]
     fn test_media_conn_spec_build_iq() {
@@ -394,7 +554,7 @@ mod tests {
                 .build()])
             .build();
 
-        let result = spec.parse_response(&response).unwrap();
+        let result = spec.parse_response(&response.as_node_ref()).unwrap();
 
         assert_eq!(result.auth, "test-auth-token");
         assert_eq!(result.ttl, 3600);
@@ -410,8 +570,11 @@ mod tests {
 
         let response = NodeBuilder::new("iq").attr("type", "result").build();
 
-        let result = spec.parse_response(&response);
-        assert!(result.is_err());
+        let result = spec.parse_response(&response.as_node_ref());
+        assert!(matches!(
+            result,
+            Err(MediaConnParseError::MissingResponseNode)
+        ));
     }
 
     #[test]
@@ -430,7 +593,7 @@ mod tests {
 
         let parsed = MediaConnHostExtended::try_from_node(&node).unwrap();
         assert_eq!(parsed.hostname, host.hostname);
-        assert_eq!(parsed.host_type, "primary");
+        assert_eq!(parsed.host_type, HostType::Primary);
         assert!(parsed.upload);
         assert!(parsed.download);
         assert_eq!(parsed.download_categories.len(), 2);
@@ -448,7 +611,7 @@ mod tests {
                 vec!["image".to_string()],
                 vec!["0".to_string()],
             ),
-            MediaConnHostExtended::simple("localhost:3000".to_string(), "fallback".to_string()),
+            MediaConnHostExtended::simple("localhost:3000".to_string(), HostType::Fallback),
         ];
 
         let response = MediaConnResponseExtended::mock("test-auth".to_string(), 300, hosts);
@@ -463,7 +626,7 @@ mod tests {
         assert_eq!(parsed.max_buckets, Some(12));
         assert_eq!(parsed.ip_token, Some("MOCK_IP_TOKEN".to_string()));
         assert_eq!(parsed.hosts.len(), 2);
-        assert_eq!(parsed.hosts[0].host_type, "primary");
-        assert_eq!(parsed.hosts[1].host_type, "fallback");
+        assert_eq!(parsed.hosts[0].host_type, HostType::Primary);
+        assert_eq!(parsed.hosts[1].host_type, HostType::Fallback);
     }
 }

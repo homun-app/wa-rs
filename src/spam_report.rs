@@ -1,13 +1,13 @@
 //! Spam reporting feature.
 //!
-//! Types and IQ specification are defined in `wa_rs_core::iq::spam_report`.
+//! Types and IQ specification are defined in `wacore::iq::spam_report`.
 
 use crate::client::Client;
 use crate::request::IqError;
-use wa_rs_core::iq::spam_report::SpamReportSpec;
+use wacore::iq::spam_report::SpamReportSpec;
 
-// Re-export types from wa_rs_core
-pub use wa_rs_core::types::{SpamFlow, SpamReportRequest, SpamReportResult, build_spam_list_node};
+// Re-export types from wacore
+pub use wacore::types::{SpamFlow, SpamReportRequest, SpamReportResult, build_spam_list_node};
 
 impl Client {
     /// Send a spam report to WhatsApp.
@@ -35,7 +35,22 @@ impl Client {
         &self,
         request: SpamReportRequest,
     ) -> Result<SpamReportResult, IqError> {
-        let spec = SpamReportSpec::new(request);
+        use wacore::iq::abprops::web;
+
+        let mut spec = SpamReportSpec::new(request);
+
+        // Attach the reported contact's tctoken so the report is accepted for a
+        // privacy-restricted account, matching WA Web's OutSpamTCTokenMixin.
+        if self
+            .ab_props()
+            .is_enabled(web::ENABLE_SPAM_REPORT_IQ_WITH_PRIVACY_TOKEN)
+            .await
+            && let Some(reported) = spec.request.from_jid.clone()
+            && let Some(token) = self.lookup_tc_token_for_jid(&reported).await
+        {
+            spec = spec.with_tc_token(token);
+        }
+
         self.execute(spec).await
     }
 }

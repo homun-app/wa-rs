@@ -1,12 +1,11 @@
-use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::{Aead, KeyInit, Payload};
 use hkdf::Hkdf;
 use sha2::Sha256;
-use wa_rs_binary::consts::{NOISE_PATTERN_XX, WA_CONN_HEADER};
-use wa_rs_core::handshake::NoiseHandshake;
-use wa_rs_core::libsignal::crypto::CryptographicHash;
-use wa_rs_core::libsignal::protocol::{PrivateKey, PublicKey};
-use wa_rs_core::noise::generate_iv;
+use wacore::handshake::NoiseHandshake;
+use wacore::libsignal::crypto::CryptographicHash;
+use wacore::libsignal::crypto::aes_256_gcm_decrypt;
+use wacore::libsignal::protocol::{PrivateKey, PublicKey};
+use wacore::noise::generate_iv;
+use wacore_binary::consts::{NOISE_PATTERN_XX, WA_CONN_HEADER};
 
 fn hex_to_bytes<const N: usize>(hex_str: &str) -> [u8; N] {
     hex::decode(hex_str)
@@ -69,17 +68,16 @@ fn test_server_static_key_decryption_with_go_values() {
         "Derived SALT does not match Go's value!"
     );
 
-    let cipher =
-        Aes256Gcm::new_from_slice(&rust_key_for_decrypt).expect("Failed to prepare GCM cipher");
-
     let iv = generate_iv(0);
-    let payload = Payload {
-        msg: &ciphertext,
-        aad: &aad_for_decrypt,
-    };
-
-    let rust_plaintext = cipher.decrypt(iv.as_ref().into(), payload)
-        .expect("AEAD DECRYPTION FAILED! The test inputs are correct, so the GCM primitive or its inputs are flawed.");
+    let mut rust_plaintext = Vec::new();
+    aes_256_gcm_decrypt(
+        &rust_key_for_decrypt,
+        &iv,
+        &aad_for_decrypt,
+        &ciphertext,
+        &mut rust_plaintext,
+    )
+    .expect("AEAD DECRYPTION FAILED! The test inputs are correct, so the GCM primitive or its inputs are flawed.");
 
     assert_eq!(
         hex::encode(rust_plaintext),
@@ -92,32 +90,25 @@ fn test_server_static_key_decryption_with_go_values() {
 
 #[test]
 fn test_live_decryption_with_go_values() {
-    use aes_gcm::aead::{Aead, Payload};
-    use hex;
-
     let go_derived_key_hex = "0e34efece6dc4516c05c53bb7e0c2128bc66c053da4e0b18afb0afe8e648c05d";
     let go_aad_hex = "78b3c79d1c15cf84ec402678ac0478106a6f201a77e4d2364de1e096d65c7bfe";
     let go_ciphertext_hex = "920d8096b1c0e4376e0667c877d746fb2697c72b940beb73e89f87cc79e43aae6a23ed5c5ec7a4e37f04a9c4a9a25f02";
     let go_expected_plaintext_hex =
         "5854d333d8e13975abd6597bbaddd49d6935ced25c93a44bd3ade508f2bec330";
 
-    let go_derived_key = hex::decode(go_derived_key_hex).expect("test hex data should be valid");
+    let go_derived_key: [u8; 32] = hex::decode(go_derived_key_hex)
+        .expect("test hex data should be valid")
+        .try_into()
+        .expect("derived key should be 32 bytes");
     let aad = hex::decode(go_aad_hex).expect("test hex data should be valid");
     let ciphertext = hex::decode(go_ciphertext_hex).expect("test hex data should be valid");
     let expected_plaintext =
         hex::decode(go_expected_plaintext_hex).expect("test hex data should be valid");
 
-    let cipher = Aes256Gcm::new_from_slice(&go_derived_key).expect("Failed to prepare GCM cipher");
-
     let iv = generate_iv(0);
 
-    let payload = Payload {
-        msg: &ciphertext,
-        aad: &aad,
-    };
-
-    let rust_plaintext = cipher
-        .decrypt(iv.as_ref().into(), payload)
+    let mut rust_plaintext = Vec::new();
+    aes_256_gcm_decrypt(&go_derived_key, &iv, &aad, &ciphertext, &mut rust_plaintext)
         .expect("AEAD DECRYPTION FAILED! The GCM primitive or its inputs are flawed.");
 
     assert_eq!(
@@ -268,4 +259,36 @@ fn test_initial_pattern_hash() {
     let actual_hash = hasher.finalize();
 
     assert_eq!(actual_hash.as_slice(), expected_hash.as_slice());
+}
+
+/// Locks the post-init hash for `Noise_XX_25519_AESGCM_SHA256` (zero-padded to
+/// 32 bytes) with WhatsApp's WA_CONN_HEADER prologue.
+///
+/// The expected value is `SHA256(name_padded || WA_CONN_HEADER)` where
+/// `name_padded` is the 32-byte pattern bytes used directly as `h0` per Noise
+/// § 5.2 (length <= HASHLEN, no SHA256 of the name).
+///
+/// Reproduce with `cargo xt sha256 --hex 4e6f6973655f58585f32353531395f41455347434d5f5348413235360000000057410603`.
+#[test]
+fn test_xx_h_after_init_matches_known_vector() {
+    let nh =
+        NoiseHandshake::new(NOISE_PATTERN_XX, &WA_CONN_HEADER).expect("noise init should succeed");
+
+    let expected: [u8; 32] =
+        hex_to_bytes("ffff0c9267310966f1311170c04b38c79504285bf5edf763e5c946492a50a755");
+    assert_eq!(
+        nh.hash(),
+        &expected,
+        "h after XX init with WA_CONN_HEADER drifted; \
+         padding bug or WA_CONN_HEADER changed"
+    );
+    // h0 == salt0 in Noise: both seeded from the (post-pad/hash) name.
+    // After authenticate(prologue), only `hash` mutates; `salt` is untouched.
+    let expected_salt: [u8; 32] =
+        hex_to_bytes("4e6f6973655f58585f32353531395f41455347434d5f53484132353600000000");
+    assert_eq!(
+        nh.salt(),
+        &expected_salt,
+        "salt should equal raw 32-byte pattern bytes (not hashed)"
+    );
 }

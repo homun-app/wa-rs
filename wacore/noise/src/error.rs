@@ -1,19 +1,17 @@
 use thiserror::Error;
+use wacore_libsignal::crypto::CryptoProviderError;
 
 /// Errors that can occur during Noise protocol operations.
-#[derive(Debug, Clone, Error)]
+#[derive(Debug, Error)]
 pub enum NoiseError {
-    #[error("Invalid pattern length: expected {expected}, got {got}")]
+    #[error("invalid pattern length: expected {expected}, got {got}")]
     InvalidPatternLength { expected: usize, got: usize },
 
-    #[error("Cryptographic operation failed: {0}")]
-    CryptoError(String),
+    #[error("AES-GCM encryption failed")]
+    Encrypt(#[source] CryptoProviderError),
 
-    #[error("AES-GCM encryption failed: {0}")]
-    Encrypt(String),
-
-    #[error("AES-GCM decryption failed: {0}")]
-    Decrypt(String),
+    #[error("AES-GCM decryption failed")]
+    Decrypt(#[source] CryptoProviderError),
 
     #[error("ciphertext too short to contain authentication tag")]
     CiphertextTooShort,
@@ -21,15 +19,18 @@ pub enum NoiseError {
     #[error("HKDF expansion failed")]
     HkdfExpandFailed,
 
-    #[error("Invalid key length for {name}: expected {expected}, got {got}")]
+    #[error("invalid key length for {name}: expected {expected}, got {got}")]
     InvalidKeyLength {
         name: &'static str,
         expected: usize,
         got: usize,
     },
 
-    #[error("Counter exhausted: nonce would be reused after 2^32 messages")]
+    #[error("counter exhausted: nonce would be reused after 2^32 messages")]
     CounterExhausted,
+
+    #[error("frame is too large (max: {max}, got: {got})")]
+    FrameTooLarge { max: usize, got: usize },
 }
 
 pub type Result<T> = std::result::Result<T, NoiseError>;

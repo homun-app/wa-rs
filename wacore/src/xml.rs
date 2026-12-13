@@ -1,5 +1,5 @@
 use std::fmt::{self, Write as _};
-use wa_rs_binary::node::{Node, NodeContent, NodeContentRef, NodeRef};
+use wacore_binary::{Node, NodeContent, NodeContentRef, NodeRef};
 
 pub struct DisplayableNode<'a>(pub &'a Node);
 
@@ -74,7 +74,7 @@ impl<'a> XmlFormattable for NodeRef<'a> {
     }
 
     fn format_content_lines(&self, indent: bool) -> Vec<String> {
-        match self.content.as_deref() {
+        match self.content.as_ref() {
             Some(NodeContentRef::Nodes(nodes)) => nodes
                 .iter()
                 .flat_map(|n| {

@@ -10,14 +10,47 @@
 //! - Timestamp is REQUIRED (non-zero) for remove
 //! - `hash` attribute is REQUIRED for update
 
-use crate::StringEnum;
-use crate::iq::node::{optional_attr, optional_child, required_attr, required_child};
+use crate::WireEnum;
+use crate::iq::node::{required_attr, required_child};
 use crate::protocol::ProtocolNode;
-use anyhow::{Result, anyhow};
 use serde::Serialize;
-use wa_rs_binary::builder::NodeBuilder;
-use wa_rs_binary::jid::Jid;
-use wa_rs_binary::node::{Node, NodeContent};
+use wacore_binary::Jid;
+use wacore_binary::builder::NodeBuilder;
+use wacore_binary::{Node, NodeRef};
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DeviceNotificationError {
+    #[error("{0}")]
+    Structure(#[from] crate::iq::node::IqParseError),
+    #[error("expected <{expected}>, got <{actual}>")]
+    UnexpectedTag {
+        expected: &'static str,
+        actual: String,
+    },
+    #[error("key-index-list missing required 'ts' attribute")]
+    MissingKeyIndexTimestamp,
+    #[error("key-index-list 'ts' value {0} exceeds i64::MAX")]
+    KeyIndexTimestampOverflow(u64),
+    #[error("device missing required 'jid' attribute")]
+    MissingDeviceJid,
+    #[error("device 'key-index' value {0} exceeds u32::MAX")]
+    KeyIndexOverflow(u64),
+    #[error("device id mismatch between jid ({jid}) and lid ({lid}) attributes")]
+    DeviceIdMismatch { jid: u16, lid: u16 },
+    #[error("unknown device operation: {0}")]
+    UnknownOperation(String),
+    #[error("timestamp is required to handle device remove notification")]
+    MissingRemoveTimestamp,
+    #[error("expected type='devices'")]
+    WrongType,
+    #[error("notification missing required 'from' attribute")]
+    MissingFrom,
+    #[error("notification timestamp {0} exceeds i64::MAX")]
+    TimestampOverflow(u64),
+    #[error("device notification missing required operation (add/remove/update)")]
+    MissingOperation,
+}
 
 /// Device notification operation type.
 ///
@@ -25,13 +58,13 @@ use wa_rs_binary::node::{Node, NodeContent};
 /// - `<add>` - Device was added
 /// - `<remove>` - Device was removed
 /// - `<update>` - Device info updated (hash-based lookup)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, StringEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireEnum)]
 pub enum DeviceNotificationType {
-    #[str = "add"]
+    #[wire = "add"]
     Add,
-    #[str = "remove"]
+    #[wire = "remove"]
     Remove,
-    #[str = "update"]
+    #[wire = "update"]
     Update,
 }
 
@@ -56,30 +89,36 @@ pub struct KeyIndexInfo {
 }
 
 impl ProtocolNode for KeyIndexInfo {
+    type Error = DeviceNotificationError;
+
     fn tag(&self) -> &'static str {
         "key-index-list"
     }
 
     fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("key-index-list").attr("ts", self.timestamp.to_string());
+        let mut builder = NodeBuilder::new("key-index-list").attr("ts", self.timestamp);
         if let Some(bytes) = self.signed_bytes {
             builder = builder.bytes(bytes);
         }
         builder.build()
     }
 
-    fn try_from_node(node: &Node) -> Result<Self> {
+    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
+        use wacore_binary::NodeContentRef;
         if node.tag != "key-index-list" {
-            return Err(anyhow!("expected <key-index-list>, got <{}>", node.tag));
+            return Err(DeviceNotificationError::UnexpectedTag {
+                expected: "key-index-list",
+                actual: node.tag.to_string(),
+            });
         }
         let ts_u64 = node
             .attrs()
             .optional_u64("ts")
-            .ok_or_else(|| anyhow!("key-index-list missing required 'ts' attribute"))?;
+            .ok_or(DeviceNotificationError::MissingKeyIndexTimestamp)?;
         let timestamp = i64::try_from(ts_u64)
-            .map_err(|_| anyhow!("key-index-list 'ts' value {} exceeds i64::MAX", ts_u64))?;
-        let signed_bytes = match &node.content {
-            Some(NodeContent::Bytes(b)) if !b.is_empty() => Some(b.clone()),
+            .map_err(|_| DeviceNotificationError::KeyIndexTimestampOverflow(ts_u64))?;
+        let signed_bytes = match node.content.as_ref() {
+            Some(NodeContentRef::Bytes(b)) if !b.is_empty() => Some(b.to_vec()),
             _ => None,
         };
         Ok(Self {
@@ -121,52 +160,52 @@ impl DeviceElement {
 }
 
 impl ProtocolNode for DeviceElement {
+    type Error = DeviceNotificationError;
+
     fn tag(&self) -> &'static str {
         "device"
     }
 
     fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("device").attr("jid", self.jid.to_string());
+        let mut builder = NodeBuilder::new("device").attr("jid", self.jid);
         if let Some(ki) = self.key_index {
-            builder = builder.attr("key-index", ki.to_string());
+            builder = builder.attr("key-index", ki);
         }
         if let Some(lid) = self.lid {
-            builder = builder.attr("lid", lid.to_string());
+            builder = builder.attr("lid", lid);
         }
         builder.build()
     }
 
-    fn try_from_node(node: &Node) -> Result<Self> {
+    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
         if node.tag != "device" {
-            return Err(anyhow!("expected <device>, got <{}>", node.tag));
+            return Err(DeviceNotificationError::UnexpectedTag {
+                expected: "device",
+                actual: node.tag.to_string(),
+            });
         }
-        let jid = node
-            .attrs()
+        let mut attrs = node.attrs();
+        let jid = attrs
             .optional_jid("jid")
-            .ok_or_else(|| anyhow!("device missing required 'jid' attribute"))?;
+            .ok_or(DeviceNotificationError::MissingDeviceJid)?;
 
-        // Parse key-index with checked conversion (u64 -> u32)
-        let key_index = match node.attrs().optional_u64("key-index") {
-            Some(v) => Some(
-                u32::try_from(v)
-                    .map_err(|_| anyhow!("device 'key-index' value {} exceeds u32::MAX", v))?,
-            ),
+        let key_index = match attrs.optional_u64("key-index") {
+            Some(v) => {
+                Some(u32::try_from(v).map_err(|_| DeviceNotificationError::KeyIndexOverflow(v))?)
+            }
             None => None,
         };
 
-        let lid = node.attrs().optional_jid("lid");
+        let lid = attrs.optional_jid("lid");
 
-        // Per WhatsApp Web: validate device ID matches between jid and lid attributes
-        // Reference: 5Yec01dI04o.js:23169-23175
         if let Some(ref lid_jid) = lid {
             let jid_device_id = jid.device;
             let lid_device_id = lid_jid.device;
             if jid_device_id != lid_device_id {
-                return Err(anyhow!(
-                    "device id mismatch between jid ({}) and lid ({}) attributes",
-                    jid_device_id,
-                    lid_device_id
-                ));
+                return Err(DeviceNotificationError::DeviceIdMismatch {
+                    jid: jid_device_id,
+                    lid: lid_device_id,
+                });
             }
         }
 
@@ -212,31 +251,26 @@ pub struct DeviceOperation {
 }
 
 impl DeviceOperation {
-    /// Parse from an add/remove/update child node.
+    /// Parse from an add/remove/update child `NodeRef`.
     ///
     /// Per WhatsApp Web (5Yec01dI04o.js:23141-23157):
     /// - `key-index-list` is REQUIRED for add/remove operations
     /// - `ts` attribute is REQUIRED for remove operations
-    pub fn try_from_child(node: &Node) -> Result<Self> {
-        let operation_type = DeviceNotificationType::try_from(node.tag.as_str())
-            .map_err(|_| anyhow!("unknown device operation: {}", node.tag))?;
+    pub fn try_from_child(node: &NodeRef<'_>) -> Result<Self, DeviceNotificationError> {
+        let operation_type = DeviceNotificationType::try_from(node.tag.as_ref())
+            .map_err(|_| DeviceNotificationError::UnknownOperation(node.tag.to_string()))?;
 
         match operation_type {
             DeviceNotificationType::Add | DeviceNotificationType::Remove => {
-                // Per WhatsApp Web: key-index-list is required for add/remove
                 let key_index_node = required_child(node, "key-index-list")?;
-                let key_index = KeyIndexInfo::try_from_node(key_index_node)?;
+                let key_index = KeyIndexInfo::try_from_node_ref(key_index_node)?;
 
-                // Per WhatsApp Web: timestamp is required for remove
                 if operation_type == DeviceNotificationType::Remove && key_index.timestamp == 0 {
-                    return Err(anyhow!(
-                        "timestamp is required to handle device remove notification"
-                    ));
+                    return Err(DeviceNotificationError::MissingRemoveTimestamp);
                 }
 
-                // Parse device element
                 let device_node = required_child(node, "device")?;
-                let device = DeviceElement::try_from_node(device_node)?;
+                let device = DeviceElement::try_from_node_ref(device_node)?;
 
                 Ok(Self {
                     operation_type,
@@ -298,47 +332,51 @@ pub struct DeviceNotification {
 }
 
 impl DeviceNotification {
-    /// Parse from a `<notification type="devices">` node.
+    /// Parse from a `<notification type="devices">` NodeRef.
     ///
     /// Per WhatsApp Web: Only ONE operation per notification is processed.
     /// Priority order: remove > add > update
     /// Returns error if no operation is found.
-    pub fn try_parse(node: &Node) -> Result<Self> {
+    pub fn try_parse(node: &NodeRef<'_>) -> Result<Self, DeviceNotificationError> {
         if node.tag != "notification" {
-            return Err(anyhow!("expected <notification>, got <{}>", node.tag));
+            return Err(DeviceNotificationError::UnexpectedTag {
+                expected: "notification",
+                actual: node.tag.to_string(),
+            });
         }
-        if optional_attr(node, "type") != Some("devices") {
-            return Err(anyhow!("expected type='devices'"));
+        if node
+            .get_attr("type")
+            .is_none_or(|v| v.as_str() != "devices")
+        {
+            return Err(DeviceNotificationError::WrongType);
         }
 
-        let from = node
-            .attrs()
+        let mut parser = node.attrs();
+        let from = parser
             .optional_jid("from")
-            .ok_or_else(|| anyhow!("notification missing required 'from' attribute"))?;
-        let lid_user = node.attrs().optional_jid("lid");
-        let stanza_id = optional_attr(node, "id")
-            .map(String::from)
-            .unwrap_or_default();
-
-        // Parse timestamp with checked conversion
-        let timestamp = match node.attrs().optional_u64("t") {
-            Some(t) => i64::try_from(t)
-                .map_err(|_| anyhow!("notification timestamp {} exceeds i64::MAX", t))?,
+            .ok_or(DeviceNotificationError::MissingFrom)?;
+        let lid_user = parser.optional_jid("lid");
+        let stanza_id = node
+            .get_attr("id")
+            .map(|v| v.as_str())
+            .unwrap_or_default()
+            .into_owned();
+        let timestamp = match parser.optional_u64("t") {
+            Some(t) => {
+                i64::try_from(t).map_err(|_| DeviceNotificationError::TimestampOverflow(t))?
+            }
             None => 0,
         };
 
         // Per WhatsApp Web: Priority order is remove > add > update
-        // Only one operation is processed per notification
-        let operation = if let Some(remove_node) = optional_child(node, "remove") {
+        let operation = if let Some(remove_node) = node.get_optional_child("remove") {
             DeviceOperation::try_from_child(remove_node)?
-        } else if let Some(add_node) = optional_child(node, "add") {
+        } else if let Some(add_node) = node.get_optional_child("add") {
             DeviceOperation::try_from_child(add_node)?
-        } else if let Some(update_node) = optional_child(node, "update") {
+        } else if let Some(update_node) = node.get_optional_child("update") {
             DeviceOperation::try_from_child(update_node)?
         } else {
-            return Err(anyhow!(
-                "device notification missing required operation (add/remove/update)"
-            ));
+            return Err(DeviceNotificationError::MissingOperation);
         };
 
         Ok(Self {
@@ -376,7 +414,7 @@ impl DeviceNotification {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wa_rs_binary::builder::NodeBuilder;
+    use wacore_binary::builder::NodeBuilder;
 
     #[test]
     fn test_device_notification_type_as_str() {
@@ -417,7 +455,7 @@ mod tests {
                 .build()])
             .build();
 
-        let parsed = DeviceNotification::try_parse(&node).unwrap();
+        let parsed = DeviceNotification::try_parse(&node.as_node_ref()).unwrap();
         assert_eq!(parsed.from.user, "185169143189667");
         assert_eq!(parsed.stanza_id, "511477682");
         assert_eq!(parsed.timestamp, 1769296817);
@@ -452,7 +490,7 @@ mod tests {
                 .build()])
             .build();
 
-        let parsed = DeviceNotification::try_parse(&node).unwrap();
+        let parsed = DeviceNotification::try_parse(&node.as_node_ref()).unwrap();
 
         // Check LID-PN mapping detection
         let (lid, pn) = parsed.lid_pn_mapping().unwrap();
@@ -481,7 +519,7 @@ mod tests {
                 .build()])
             .build();
 
-        let parsed = DeviceNotification::try_parse(&node).unwrap();
+        let parsed = DeviceNotification::try_parse(&node.as_node_ref()).unwrap();
 
         let op = &parsed.operation;
         assert_eq!(op.operation_type, DeviceNotificationType::Update);
@@ -502,7 +540,7 @@ mod tests {
             .children([NodeBuilder::new("update").attr("hash", "test_hash").build()])
             .build();
 
-        let parsed = DeviceNotification::try_parse(&node).unwrap();
+        let parsed = DeviceNotification::try_parse(&node.as_node_ref()).unwrap();
         // No mapping should be detected when from is also a LID
         assert!(parsed.lid_pn_mapping().is_none());
     }
@@ -522,7 +560,7 @@ mod tests {
                 .build()])
             .build();
 
-        let result = DeviceNotification::try_parse(&node);
+        let result = DeviceNotification::try_parse(&node.as_node_ref());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("key-index-list"));
     }
@@ -547,7 +585,7 @@ mod tests {
                 .build()])
             .build();
 
-        let result = DeviceNotification::try_parse(&node);
+        let result = DeviceNotification::try_parse(&node.as_node_ref());
         assert!(result.is_err());
         assert!(
             result
@@ -576,8 +614,12 @@ mod tests {
                 .build()])
             .build();
 
-        let result = DeviceNotification::try_parse(&node);
+        let result = DeviceNotification::try_parse(&node.as_node_ref());
         assert!(result.is_err());
+        assert!(matches!(
+            &result,
+            Err(DeviceNotificationError::DeviceIdMismatch { jid: 64, lid: 99 })
+        ));
         assert!(
             result
                 .unwrap_err()
@@ -605,7 +647,7 @@ mod tests {
                 .build()])
             .build();
 
-        let parsed = DeviceNotification::try_parse(&node).unwrap();
+        let parsed = DeviceNotification::try_parse(&node.as_node_ref()).unwrap();
         assert_eq!(parsed.operation.devices[0].device_id(), 64);
         assert!(parsed.operation.devices[0].lid.is_some());
     }
@@ -620,7 +662,7 @@ mod tests {
             .attr("t", "1000")
             .build(); // No operation children
 
-        let result = DeviceNotification::try_parse(&node);
+        let result = DeviceNotification::try_parse(&node.as_node_ref());
         assert!(result.is_err());
         assert!(
             result
@@ -659,7 +701,7 @@ mod tests {
             ])
             .build();
 
-        let parsed = DeviceNotification::try_parse(&node).unwrap();
+        let parsed = DeviceNotification::try_parse(&node.as_node_ref()).unwrap();
         // Should process remove, not add
         assert_eq!(
             parsed.operation.operation_type,
@@ -679,7 +721,7 @@ mod tests {
             .children([NodeBuilder::new("update").build()]) // Missing hash attribute
             .build();
 
-        let result = DeviceNotification::try_parse(&node);
+        let result = DeviceNotification::try_parse(&node.as_node_ref());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("hash"));
     }

@@ -1,0 +1,41 @@
+name: App-state validation generation
+on:
+  pull_request:
+    paths:
+      - 'tools/whatspec-codegen/**'
+      - 'wacore/appstate/**'
+      - 'wacore/src/appstate_sync.rs'
+      - 'src/client/app_state.rs'
+      - 'waproto/src/lib.rs'
+      - '.github/workflows/appstate-validation.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/whatspec-codegen/**'
+      - 'wacore/appstate/**'
+      - 'wacore/src/appstate_sync.rs'
+      - 'src/client/app_state.rs'
+      - 'waproto/src/lib.rs'
+      - '.github/workflows/appstate-validation.yml'
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-appstate
+      - name: Verify pinned app-state programs and native output
+        env:
+          RUSTFLAGS: ''
+        run: mbx run -p whatspec-codegen --bin appstate-validation -- --check
+      - name: Compare generated validators with the official isolated-method fixtures
+        env:
+          RUSTFLAGS: ''
+        run: mbx test -p wacore-appstate --lib validation

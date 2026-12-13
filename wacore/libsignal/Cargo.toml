@@ -1,44 +1,70 @@
 [package]
-name = "wa-rs-libsignal"
-version = "0.2.0"
-edition = "2024"
+name = "wacore-libsignal"
+version = "0.8.0"
+edition.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
-license = "MIT"
-repository = "https://github.com/homunbot/wa-rs"
-description = "Signal Protocol implementation for the WhatsApp platform"
+license = "MIT AND BSD-3-Clause"
+rust-version.workspace = true
+repository = "https://github.com/oxidezap/whatsapp-rust"
+description = "Storage-compatible Signal protocol with a sans-I/O state engine"
+
+[features]
+legacy-session-interop = ["dep:wacore-derive"]
+bench-internals = []
 
 [dependencies]
-aes = { workspace = true }
-aes-gcm = { workspace = true }
-arrayref = "0.3.9"
-async-trait = { workspace = true }
-cbc = { version = "0.1.2", features = ["alloc"] }
-chrono = { workspace = true, features = ["now", "serde"] }
-ctr = { workspace = true }
-curve25519-dalek = { version = "4.1.3", features = ["digest"] }
-derive_more = { version = "2.1.0", features = ["from", "into", "try_from"] }
-displaydoc = "0.2.5"
-ghash = "0.5.1"
-hex = { workspace = true }
-hkdf = { workspace = true }
-hmac = { workspace = true }
-itertools = { version = "0.14.0", default-features = false, features = ["use_alloc"] }
-log = { workspace = true }
-prost = { workspace = true }
-rand = { workspace = true }
-serde = { workspace = true, features = ["alloc"] }
-sha1 = { version = "0.10.6", default-features = false }
-sha2 = { workspace = true }
-subtle = "2.6.1"
-thiserror = { workspace = true }
-uuid = { version = "1.18.1", default-features = false }
-wa-rs-proto = { workspace = true }
-x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+arrayvec = { version = "0.7.8", default-features = false }
+aes.workspace = true
+aes-gcm.workspace = true
+cbc = { workspace = true, features = ["block-padding"] }
+ctr.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+rand.workspace = true
+serde.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+async-lock.workspace = true
+portable-atomic.workspace = true
+hex.workspace = true
+itoa.workspace = true
+libcrux-ml-kem.workspace = true
+wacore-binary.workspace = true
+# Only the opt-in legacy wire enums use the derive macro.
+wacore-derive = { workspace = true, optional = true }
+waproto.workspace = true
+log.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+# PQXDH's portable path must reproduce the same public key from stored seeds.
+ml-kem = { version = "=0.3.7", default-features = false, features = ["zeroize", "hazmat"] }
 
 [dev-dependencies]
-futures = { version = "0.3", default-features = false, features = ["executor"] }
-iai-callgrind = { workspace = true }
+syn = { version = "3.0", features = ["full", "visit"] }
+ciborium = "0.2"
+divan.workspace = true
+futures = { workspace = true, features = ["executor"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true
 
 [[bench]]
-name = "libsignal_benchmark"
+name = "rewrite_benchmark"
+harness = false
+
+[[bench]]
+name = "classic_benchmark"
+harness = false
+
+[[bench]]
+name = "curve_benchmark"
+harness = false
+
+[[bench]]
+name = "x3dh_benchmark"
 harness = false

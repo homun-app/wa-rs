@@ -1,29 +1,40 @@
 [package]
-name = "wa-rs-noise"
-version = "0.2.0"
+name = "wacore-noise"
+version = "0.8.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
 license = "MIT"
-repository = "https://github.com/homunbot/wa-rs"
+repository = "https://github.com/oxidezap/whatsapp-rust"
 description = "Noise Protocol implementation for WhatsApp with AES-256-GCM"
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
+
+[features]
+# Exposes `wacore_noise::test_util` (cert-chain bytes builder, etc.) so
+# downstream crates can share fixtures with the unit tests in this crate.
+test-util = []
 
 [dependencies]
-aes-gcm = { workspace = true }
-anyhow = { workspace = true }
 bytes = { workspace = true }
 hkdf = { workspace = true }
+libcrux-ml-kem = { workspace = true, features = ["mlkem512"] }
 log = { workspace = true }
-prost = { workspace = true }
 rand = { workspace = true }
-rand_core = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-wa-rs-binary = { workspace = true }
-wa-rs-libsignal = { workspace = true }
-wa-rs-proto = { workspace = true }
+wacore-binary = { workspace = true }
+wacore-libsignal = { workspace = true }
+waproto = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
-hex = { workspace = true }
+divan = { workspace = true }
+
+[[bench]]
+name = "noise_benchmark"
+harness = false
+
+[lints]
+workspace = true

@@ -1,0 +1,254 @@
+permissions:
+  contents: read
+name: Binary Size
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: Pinned Rust version for a main baseline; alternate compilers do not publish graphs
+        required: false
+        type: string
+        default: 1.100.0
+
+concurrency:
+  # head_ref alone could collide across forks; the PR number is unique.
+  group: binary-size-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.0
+  CARGO_TERM_COLOR: always
+  PROTOC_VERSION: "3.25.3"
+  CARGO_BLOAT_VERSION: "0.12.1"
+  CARGO_LLVM_LINES_VERSION: "0.4.46"
+
+jobs:
+  binary-size-pr:
+    if: github.event_name == 'pull_request'
+    name: Binary Size (PR)
+    runs-on: ubuntu-latest
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Install tools (protoc, cargo-binstall)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }},cargo-binstall
+
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-binary-size
+          incremental: 'false'
+          wrap-cargo: 'true'
+
+      # Keep the bootstrap executable when switching to an older PR tree.
+      - name: Build size workflow tooling
+        run: |
+          mbx build --locked -p whatsapp-xtask
+          install -m 755 target/debug/whatsapp-xtask "$RUNNER_TEMP/size-xtask"
+
+      # measure_binary_size builds an example, which pulls the cpal dev-dependency (alsa-sys).
+      - name: Install ALSA dev headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev unzip
+      - name: Download validated PR base measurement
+        id: baseline
+        if: github.event.pull_request.base.ref == 'main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-baseline --out-dir "$RUNNER_TEMP/size-base"'
+      # A main push can still be queued. Build the exact base first so
+      # failure diagnostics always inspect the PR binary left by the next build.
+      - name: Measure frozen PR base
+        if: steps.baseline.outputs.available != 'true'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          "$RUNNER_TEMP/size-xtask" ci workflow size-prepare
+          "$RUNNER_TEMP/size-xtask" ci measure-binary-size --gate-only --out-dir "$RUNNER_TEMP/size-base"
+          git diff --exit-code
+      - name: Prepare frozen PR comparison
+        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-prepare'
+      - name: Measure binary size
+        id: measure
+        run: |
+          "$RUNNER_TEMP/size-xtask" ci measure-binary-size --gate-only --out-dir size-out --event-head "$HEAD_SHA"
+          git diff --exit-code
+
+      # Informational (job summary); the real gate is the report script below.
+      # Tolerates the window before the first push run creates the series.
+      - name: Compare against gh-pages series
+        continue-on-error: true
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: "whatsapp-rust binary size"
+          tool: "customSmallerIsBetter"
+          output-file-path: size-out/size-metrics.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: false
+          save-data-file: false
+          benchmark-data-dir-path: dev/binary-size
+          summary-always: true
+
+      # The event payload freezes the labels at trigger time; query them
+      # live so adding size-increase-ok + re-running the job works.
+      - name: Check size-increase-ok label
+        id: override
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-override'
+      # No GH_TOKEN here: the report script is PR-controlled code.
+      - name: Generate report and evaluate gate
+        id: report
+        env:
+          BASE_DIR: ${{ runner.temp }}/size-base
+          ALLOW_SIZE_INCREASE: ${{ steps.override.outputs.allow }}
+        run: |
+          "$RUNNER_TEMP/size-xtask" ci binary-size-report --head size-out --out-dir size-out
+          "$RUNNER_TEMP/size-xtask" ci workflow append-summary size-out/report.md
+      # The probe selects diagnostics. The final step enforces the same gate
+      # even if a later upload, comment or diagnostic step fails.
+      - name: Check whether size diagnostics are needed
+        id: budget
+        continue-on-error: true
+        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-gate'
+      - name: Upload size artifacts
+        if: ${{ !cancelled() && steps.measure.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: size-metrics
+          path: size-out/
+          if-no-files-found: error
+          retention-days: 90
+      # Fork PRs run with a read-only token, so they only get the job summary.
+      - name: Post sticky PR comment
+        if: ${{ !cancelled() && steps.report.outcome == 'success' && github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-comment'
+      - name: Install cargo-bloat and cargo-llvm-lines for a failed budget
+        if: ${{ !cancelled() && steps.budget.outcome == 'failure' }}
+        run: >
+          cargo binstall --no-confirm
+          cargo-bloat@${{ env.CARGO_BLOAT_VERSION }}
+          cargo-llvm-lines@${{ env.CARGO_LLVM_LINES_VERSION }}
+      - name: Diagnose the measured binary
+        if: ${{ !cancelled() && steps.budget.outcome == 'failure' }}
+        run: |
+          "$RUNNER_TEMP/size-xtask" ci measure-binary-size --skip-build --out-dir size-diagnostics --event-head "$HEAD_SHA"
+          git diff --exit-code
+      - name: Upload size diagnostics
+        if: ${{ !cancelled() && steps.budget.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: size-diagnostics
+          path: size-diagnostics/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Enforce size budget
+        if: ${{ !cancelled() && steps.report.outcome == 'success' }}
+        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-gate'
+  binary-size-push:
+    # Dispatch only publishes from main so stray branches can't pollute the series.
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    name: Binary Size (push)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # github-action-benchmark deploys the gh-pages site after auto-push.
+      deployments: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+
+      - name: Validate measurement toolchain
+        id: compiler
+        env:
+          REQUESTED_TOOLCHAIN: ${{ inputs.toolchain }}
+          DEFAULT_SIZE_TOOLCHAIN: ${{ env.RUSTUP_TOOLCHAIN }}
+        run: cargo run --locked --quiet -p whatsapp-xtask -- ci workflow size-toolchain
+
+      - name: Install measurement toolchain
+        if: steps.compiler.outputs.toolchain != env.RUSTUP_TOOLCHAIN
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.compiler.outputs.toolchain }}
+
+      - name: Install tools (protoc, cargo-binstall)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }},cargo-binstall
+
+      - name: Install cargo-bloat and cargo-llvm-lines
+        run: >
+          cargo binstall --no-confirm
+          cargo-bloat@${{ env.CARGO_BLOAT_VERSION }}
+          cargo-llvm-lines@${{ env.CARGO_LLVM_LINES_VERSION }}
+
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-binary-size
+          toolchain: ${{ steps.compiler.outputs.toolchain }}
+          incremental: 'false'
+          wrap-cargo: 'true'
+
+      # measure_binary_size builds an example, which pulls the cpal dev-dependency (alsa-sys).
+      - name: Install ALSA dev headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Measure binary size
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.compiler.outputs.toolchain }}
+        run: |
+          cargo run --locked --quiet -p whatsapp-xtask -- ci measure-binary-size --out-dir size-out
+          git diff --exit-code
+
+      # This artifact is the comparison baseline for PR runs.
+      - name: Upload size artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: size-metrics
+          path: size-out/
+          if-no-files-found: error
+          retention-days: 90
+
+      # Post-merge safety net: alerts on the commit when a regression landed
+      # despite (or around) the PR gate, e.g. via the size-increase-ok label.
+      - name: Store series on gh-pages
+        if: steps.compiler.outputs.publish == 'true'
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: "whatsapp-rust binary size"
+          tool: "customSmallerIsBetter"
+          output-file-path: size-out/size-metrics.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          benchmark-data-dir-path: dev/binary-size
+          max-items-in-chart: 200
+          alert-threshold: "102%"
+          comment-on-alert: true
+          fail-on-alert: false
+          summary-always: true

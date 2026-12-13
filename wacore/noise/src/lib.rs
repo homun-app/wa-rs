@@ -12,7 +12,7 @@
 //! # Example (Generic)
 //!
 //! ```ignore
-//! use wa_rs_noise::{NoiseState, generate_iv};
+//! use wacore_noise::{NoiseState, generate_iv};
 //!
 //! let mut noise = NoiseState::new(b"Noise_XX_25519_AESGCM_SHA256\0\0\0\0", &prologue)?;
 //! noise.authenticate(&my_ephemeral_public);
@@ -24,8 +24,8 @@
 //! # Example (WhatsApp)
 //!
 //! ```ignore
-//! use wa_rs_noise::NoiseHandshake;
-//! use wa_rs_binary::consts::{NOISE_PATTERN_XX, WA_CONN_HEADER};
+//! use wacore_noise::NoiseHandshake;
+//! use wacore_binary::consts::{NOISE_PATTERN_XX, WA_CONN_HEADER};
 //!
 //! let mut nh = NoiseHandshake::new(NOISE_PATTERN_XX, &WA_CONN_HEADER)?;
 //! nh.authenticate(&ephemeral_public);
@@ -37,19 +37,29 @@ mod edge_routing;
 mod error;
 pub mod framing;
 mod handshake;
+pub mod pq;
 mod state;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 
-pub use aes_gcm::Aes256Gcm;
 pub use edge_routing::{
     EdgeRoutingError, MAX_EDGE_ROUTING_LEN, build_edge_routing_preintro, build_handshake_header,
+    handshake_header,
 };
 pub use error::{NoiseError, Result};
 pub use handshake::{
-    HandshakeError, HandshakeUtils, IkFallbackInputs, IkHandshakeOutcome, IkHandshakeState,
-    IkServerHelloOutcome, NoiseHandshake, Result as HandshakeResult, VerifiedServerCertChain,
-    WA_CERT_PUB_KEY, XxFallbackHandshakeState, XxHandshakeOutcome, XxHandshakeState,
+    HandshakeError, HandshakeUtils, IkAwaitingServerHello, IkFallbackInputs, IkHandshakeOutcome,
+    IkHandshakeState, IkServerHelloOutcome, NoiseCertPolicy, NoiseHandshake,
+    Result as HandshakeResult, VerifiedServerCertChain, WA_CERT_PUB_KEY, XxClientFinish,
+    XxFallbackHandshakeState, XxHandshakeOutcome, XxHandshakeState,
+};
+pub use pq::{
+    IkKemFsAwaitingServerHello, IkKemFsFallbackInputs, IkKemFsHandshakeState,
+    IkKemFsServerHelloOutcome, MLKEM512_CIPHERTEXT_LEN, MLKEM512_PUBLIC_KEY_LEN,
+    MLKEM512_SHARED_SECRET_LEN, PQ_SERVER_HELLO_TLV_PREFIX_LEN, XxKemFsClientFinish,
+    XxKemFsFallbackHandshakeState, XxKemFsHandshakeOutcome, XxKemFsHandshakeState,
+    decode_pq_ik_server_ciphertext_tlv, encode_pq_ik_client_ciphertext_tlv,
+    encode_pq_ik_client_ephemeral_tlv, parse_pq_server_hello_payload,
 };
 pub use state::{NoiseCipher, NoiseKeys, NoiseState, generate_iv};

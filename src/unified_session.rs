@@ -3,19 +3,23 @@
 //! Sends `<ib><unified_session id="..."/></ib>` stanzas to match WhatsApp Web behavior.
 //! Features: server time sync, duplicate prevention, sequence counter.
 
+use async_lock::Mutex;
 use log::debug;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use tokio::sync::Mutex;
-use wa_rs_core::ib::{IbStanza, UnifiedSession};
-use wa_rs_core::protocol::ProtocolNode;
-use wa_rs_binary::node::Node;
+use portable_atomic::{AtomicI64, AtomicU64};
+use std::sync::atomic::Ordering;
+use wacore::ib::{IbStanza, UnifiedSession};
+use wacore::protocol::ProtocolNode;
+use wacore_binary::Node;
 
 /// Manager for unified session telemetry.
-pub struct UnifiedSessionManager {
-    server_time_offset_ms: Arc<AtomicI64>,
-    last_sent_id: Arc<Mutex<Option<String>>>,
-    sequence: Arc<AtomicU64>,
+///
+/// Fields are held inline rather than behind `Arc`: the manager is not
+/// `Clone`, exposes no field handles, and every op borrows `&self` from the
+/// `Client` (itself always behind `Arc`), so no independent owner exists.
+pub(crate) struct UnifiedSessionManager {
+    server_time_offset_ms: AtomicI64,
+    last_sent_id: Mutex<Option<String>>,
+    sequence: AtomicU64,
 }
 
 impl Default for UnifiedSessionManager {
@@ -25,44 +29,101 @@ impl Default for UnifiedSessionManager {
 }
 
 impl UnifiedSessionManager {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            server_time_offset_ms: Arc::new(AtomicI64::new(0)),
-            last_sent_id: Arc::new(Mutex::new(None)),
-            sequence: Arc::new(AtomicU64::new(0)),
+            server_time_offset_ms: AtomicI64::new(0),
+            last_sent_id: Mutex::new(None),
+            sequence: AtomicU64::new(0),
         }
     }
 
-    pub fn server_time_offset_ms(&self) -> i64 {
+    #[cfg(test)]
+    pub(crate) fn server_time_offset_ms(&self) -> i64 {
         self.server_time_offset_ms.load(Ordering::Relaxed)
     }
 
-    pub fn sequence(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn sequence(&self) -> u64 {
         self.sequence.load(Ordering::Relaxed)
     }
 
     /// Update server time offset from node's `t` attribute (Unix timestamp in seconds).
-    pub fn update_server_time_offset(&self, node: &Node) {
-        if let Some(t_str) = node.attrs.get("t").and_then(|v| v.as_str())
-            && let Ok(server_time) = t_str.parse::<i64>()
+    #[cfg(test)]
+    pub(crate) fn update_server_time_offset(&self, node: &wacore_binary::NodeRef<'_>) {
+        self.update_server_time_offset_at(node, wacore::time::now_secs());
+    }
+
+    pub(crate) fn update_server_time_offset_at(
+        &self,
+        node: &wacore_binary::NodeRef<'_>,
+        local_time: i64,
+    ) {
+        if let Some(t_val) = node.get_attr("t").map(|v| v.as_str())
+            && let Ok(server_time) = t_val.parse::<i64>()
             && server_time > 0
         {
-            let local_time = chrono::Utc::now().timestamp();
-            let offset_ms = (server_time - local_time) * 1000;
+            let Some(offset_ms) = server_time
+                .checked_sub(local_time)
+                .and_then(|offset| offset.checked_mul(1000))
+            else {
+                return;
+            };
             self.server_time_offset_ms
                 .store(offset_ms, Ordering::Relaxed);
             debug!(target: "UnifiedSession", "Server time offset: {}ms", offset_ms);
         }
     }
 
-    pub fn calculate_session_id(&self) -> String {
+    /// Update server time offset using RTT-adjusted midpoint calculation.
+    ///
+    /// WA Web: `Math.round((startTime + rtt/2) / 1000 - serverTime)`
+    ///
+    /// This gives a more accurate clock skew estimate by assuming the server
+    /// timestamp corresponds to the midpoint of the round trip.
+    pub(crate) fn update_server_time_offset_with_rtt(
+        &self,
+        node: &wacore_binary::NodeRef<'_>,
+        start_time_ms: i64,
+        rtt_ms: i64,
+    ) {
+        if let Some(t_val) = node.get_attr("t").map(|v| v.as_str())
+            && let Ok(server_time) = t_val.parse::<i64>()
+            && server_time > 0
+        {
+            let Some(midpoint_ms) = start_time_ms.checked_add(rtt_ms / 2) else {
+                return;
+            };
+            let midpoint_s = midpoint_ms / 1000;
+            let Some(offset_ms) = server_time
+                .checked_sub(midpoint_s)
+                .and_then(|offset| offset.checked_mul(1000))
+            else {
+                return;
+            };
+            self.server_time_offset_ms
+                .store(offset_ms, Ordering::Relaxed);
+            debug!(target: "UnifiedSession", "Server time offset: {}ms (RTT: {}ms)", offset_ms, rtt_ms);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn calculate_session_id(&self) -> String {
+        self.calculate_session_id_at(wacore::time::now_millis())
+    }
+
+    pub(crate) fn calculate_session_id_at(&self, now_millis: i64) -> String {
         let offset = self.server_time_offset_ms.load(Ordering::Relaxed);
-        UnifiedSession::calculate_id(offset)
+        UnifiedSession::calculate_id_at(offset, now_millis)
     }
 
     /// Prepare to send unified session. Returns None if duplicate (already sent this ID).
-    pub async fn prepare_send(&self) -> Option<(Node, u64)> {
-        let session_id = self.calculate_session_id();
+    #[cfg(test)]
+    pub(crate) async fn prepare_send(&self) -> Option<(Node, u64)> {
+        self.prepare_send_at(wacore::time::now_millis()).await
+    }
+
+    pub(crate) async fn prepare_send_at(&self, now_millis: i64) -> Option<(Node, u64)> {
+        let session_id = self.calculate_session_id_at(now_millis);
 
         {
             let mut last_id = self.last_sent_id.lock().await;
@@ -91,12 +152,13 @@ impl UnifiedSessionManager {
     }
 
     /// Clear last sent ID to allow retry on failure.
-    pub async fn clear_last_sent(&self) {
+    pub(crate) async fn clear_last_sent(&self) {
         *self.last_sent_id.lock().await = None;
     }
 
     /// Reset state on disconnect (keeps sequence counter).
-    pub async fn reset(&self) {
+    #[cfg(test)]
+    pub(crate) async fn reset(&self) {
         self.server_time_offset_ms.store(0, Ordering::Relaxed);
         *self.last_sent_id.lock().await = None;
     }
@@ -105,7 +167,41 @@ impl UnifiedSessionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wa_rs_binary::builder::NodeBuilder;
+    use wacore_binary::builder::NodeBuilder;
+
+    #[test]
+    fn explicit_server_offset_keeps_the_previous_value_on_overflow() {
+        let session = UnifiedSessionManager::new();
+        let valid = NodeBuilder::new("success").attr("t", "1700000010").build();
+        session.update_server_time_offset_at(&valid.as_node_ref(), 1_700_000_000);
+        assert_eq!(session.server_time_offset_ms(), 10_000);
+        assert_eq!(
+            session.calculate_session_id_at(1_700_000_000_000),
+            UnifiedSession::calculate_id_at(10_000, 1_700_000_000_000)
+        );
+        let invalid = NodeBuilder::new("success")
+            .attr("t", "1000000000000000000")
+            .build();
+        session.update_server_time_offset_at(&invalid.as_node_ref(), 1_700_000_000);
+        assert_eq!(session.server_time_offset_ms(), 10_000);
+        assert_eq!(
+            session.calculate_session_id_at(1_700_000_000_000),
+            UnifiedSession::calculate_id_at(10_000, 1_700_000_000_000)
+        );
+    }
+
+    #[test]
+    fn test_manager_fields_are_inline() {
+        // Locks the inline shape: every field lives in the manager itself, so
+        // `new()` performs zero heap allocations. Reintroducing an `Arc`
+        // wrapper changes this sum and fails the test. Compositional, so
+        // widths and repacks do not matter. Rebaseline per
+        // [layout asserts](../agent_docs/testing.md).
+        assert_eq!(
+            size_of::<UnifiedSessionManager>(),
+            size_of::<AtomicI64>() + size_of::<Mutex<Option<String>>>() + size_of::<AtomicU64>()
+        );
+    }
 
     #[test]
     fn test_manager_default() {
@@ -118,12 +214,10 @@ mod tests {
     fn test_update_server_time_offset() {
         let manager = UnifiedSessionManager::new();
 
-        let server_time = chrono::Utc::now().timestamp() + 10;
-        let node = NodeBuilder::new("success")
-            .attr("t", server_time.to_string())
-            .build();
+        let server_time = wacore::time::now_secs() + 10;
+        let node = NodeBuilder::new("success").attr("t", server_time).build();
 
-        manager.update_server_time_offset(&node);
+        manager.update_server_time_offset(&node.as_node_ref());
 
         let offset = manager.server_time_offset_ms();
         assert!(
@@ -138,17 +232,17 @@ mod tests {
         let manager = UnifiedSessionManager::new();
 
         let node = NodeBuilder::new("success").build();
-        manager.update_server_time_offset(&node);
+        manager.update_server_time_offset(&node.as_node_ref());
         assert_eq!(manager.server_time_offset_ms(), 0);
 
         let node = NodeBuilder::new("success")
             .attr("t", "not_a_number")
             .build();
-        manager.update_server_time_offset(&node);
+        manager.update_server_time_offset(&node.as_node_ref());
         assert_eq!(manager.server_time_offset_ms(), 0);
 
         let node = NodeBuilder::new("success").attr("t", "0").build();
-        manager.update_server_time_offset(&node);
+        manager.update_server_time_offset(&node.as_node_ref());
         assert_eq!(manager.server_time_offset_ms(), 0);
     }
 
@@ -211,9 +305,9 @@ mod tests {
         let manager = UnifiedSessionManager::new();
 
         let node = NodeBuilder::new("success")
-            .attr("t", (chrono::Utc::now().timestamp() + 10).to_string())
+            .attr("t", (wacore::time::now_secs() + 10).to_string())
             .build();
-        manager.update_server_time_offset(&node);
+        manager.update_server_time_offset(&node.as_node_ref());
         let (_, seq1) = manager.prepare_send().await.unwrap();
         assert_eq!(seq1, 1);
 

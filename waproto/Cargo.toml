@@ -1,15 +1,60 @@
 [package]
-name = "wa-rs-proto"
-version = "0.2.0"
+name = "waproto"
+version = "0.8.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
-license = "MIT"
-repository = "https://github.com/homunbot/wa-rs"
+license = "MIT AND Apache-2.0"
+repository = "https://github.com/oxidezap/whatsapp-rust"
 description = "Protocol Buffers definitions for WhatsApp"
+exclude = ["generated-api.snapshot"]
+
+# Generated enums use serde_repr under `serde-enum-repr`.
+[package.metadata.cargo-machete]
+ignored = ["serde_repr"]
+
+[features]
+default = []
+serde-deserialize = []
+serde-snake-case = ["serde-deserialize"]
+# Enums (de)serialize as their numeric repr instead of the variant name — what
+# the JS bridge / camelCase serializer expects.
+serde-enum-repr = ["dep:serde_repr"]
+protobuf-reference = [
+    "dep:buffa", "dep:buffa-build", "dep:buffa-descriptor",
+    "dep:prettyplease", "dep:quote", "dep:syn",
+]
 
 [dependencies]
-prost = { workspace = true, features = ["derive"] }
+bytes = { workspace = true }
+hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher", "serde"] }
 serde = { workspace = true }
+serde_repr = { version = "0.1", optional = true }
+thiserror = { workspace = true }
 
 [build-dependencies]
-prost-build = { workspace = true }
+thiserror = { workspace = true }
+# Buffa is used only to generate the differential reference.
+buffa = { workspace = true, optional = true }
+buffa-build = { workspace = true, optional = true }
+buffa-descriptor = { workspace = true, optional = true }
+heck = { workspace = true }
+sha2 = { workspace = true }
+syn = { version = "3.0", features = ["full", "visit-mut"], optional = true }
+quote = { version = "1", optional = true }
+prettyplease = { version = "0.3", optional = true }
+
+[dev-dependencies]
+buffa = { workspace = true }
+divan = { workspace = true }
+sha2 = { workspace = true }
+buffa-build = { workspace = true }
+buffa-descriptor = { workspace = true }
+heck = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
+syn = { version = "3.0", features = ["full", "visit-mut"] }
+quote = "1"
+prettyplease = "0.3"
+
+[lints]
+workspace = true

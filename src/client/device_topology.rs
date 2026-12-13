@@ -1,0 +1,671 @@
+//! Device-topology change tracking for the per-group device-list memo.
+//!
+//! "Topology" here means anything that can change a device-list answer:
+//! registry record writes/invalidations and LID-PN mapping changes. Instead of
+//! trusting every write path to remember a manual generation bump, the bump
+//! lives INSIDE the write chokepoints ([`DeviceRegistryCache`] and
+//! `LidPnCache::add`), so a writer cannot forget it by construction.
+//!
+//! Each change also logs WHICH canonical users it touched (both namespaces),
+//! so a memo whose generation went stale can prove "none of the changed users
+//! are in my group" and re-stamp itself instead of recomputing. Every doubtful
+//! case (log overflow, global events) degrades to a recompute, never to
+//! serving stale data.
+
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+
+use portable_atomic::AtomicU64;
+
+use super::member_index::{ChangedMembers, MemberIndex};
+
+/// Bound on the fingerprints the log retains, summed over every change still
+/// in it. Fingerprints cost 8 bytes per touched user. Large changes add a Bloom
+/// filter with 2 to 4 bytes per fingerprint. A single mapping or registry write
+/// is one to three fingerprints, and the fingerprint array for a
+/// 256-member group (three identifiers per member, recorded as ONE change)
+/// is ~6 KiB, so the log holds several such refreshes before it overflows.
+/// Overflow just disables the scoped-revalidation fast path for memos older
+/// than the evicted change, which then recompute once.
+///
+/// Fingerprints rather than the identifiers themselves for the same reason
+/// `MemberIndex` uses them: the only question ever asked is "did a change
+/// touch this memo's members", and a collision can only force a recompute.
+/// As a ring of strings the log overflowed on any refresh past ~85 members,
+/// which made every other group's memo recompute for a refresh that touched
+/// one group.
+///
+/// A bound, not a preallocation: the deque grows into it, because a session
+/// that never touches a group never writes an entry.
+pub(crate) const TOPOLOGY_LOG_CAPACITY: usize = 4096;
+
+struct TopologyLog {
+    /// (generation, the users that change touched), oldest first.
+    entries: VecDeque<(u64, ChangedMembers)>,
+    /// Fingerprints held across `entries`, the quantity the bound is on.
+    fingerprints: usize,
+    /// Highest generation evicted from `entries` (0 = nothing evicted).
+    /// A memo older than this cannot be proven clean and must recompute.
+    floor: u64,
+}
+
+type RegistryMutexSlot = std::sync::Mutex<Weak<async_lock::Mutex<()>>>;
+
+/// Shared tracker: a monotonic generation plus the bounded changed-users log.
+pub(crate) struct DeviceTopology {
+    generation: AtomicU64,
+    log: std::sync::Mutex<TopologyLog>,
+    registry_mutation: RegistryMutexSlot,
+}
+
+/// Keep one mutex shared by every holder and queued acquisition, and release
+/// its weak allocation header when the last operation retires. A permanently
+/// stored async mutex retains its 72-byte event after even an uncontended use.
+struct RegistryMutexLease<'a> {
+    slot: &'a RegistryMutexSlot,
+    mutex: Option<Arc<async_lock::Mutex<()>>>,
+}
+
+impl Drop for RegistryMutexLease<'_> {
+    /// Retire idle state under the same admission lock used by new operations.
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        // Decrement under admission too: concurrent final cancellations must
+        // not both observe the other's lease and leave a dead weak header.
+        drop(self.mutex.take());
+        if slot.strong_count() == 0 {
+            *slot = Weak::new();
+        }
+    }
+}
+
+/// Proof that a device-registry mutation is serialized with authoritative
+/// refresh publication. The cache write API requires this token so new write
+/// paths cannot accidentally bypass the ordering invariant.
+pub(crate) struct DeviceRegistryMutationGuard<'a> {
+    // Release the actual lock before the lease can retire its allocation.
+    _guard: async_lock::MutexGuardArc<()>,
+    _lease: RegistryMutexLease<'a>,
+}
+
+impl DeviceTopology {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            generation: AtomicU64::new(0),
+            log: std::sync::Mutex::new(TopologyLog {
+                entries: VecDeque::new(),
+                fingerprints: 0,
+                floor: 0,
+            }),
+            registry_mutation: std::sync::Mutex::new(Weak::new()),
+        })
+    }
+
+    pub(crate) fn current(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Share one mutex across holders and queued acquisitions, retaining
+    /// publication ordering through ACK and retiring its allocation when idle.
+    pub(crate) async fn lock_registry(&self) -> DeviceRegistryMutationGuard<'_> {
+        let lease = {
+            let mut slot = self
+                .registry_mutation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mutex = slot.upgrade().unwrap_or_else(|| {
+                let mutex = Arc::new(async_lock::Mutex::new(()));
+                *slot = Arc::downgrade(&mutex);
+                mutex
+            });
+            RegistryMutexLease {
+                slot: &self.registry_mutation,
+                mutex: Some(mutex),
+            }
+        };
+        // Cancellation drops the acquisition future before its earlier lease,
+        // so queued users also participate in allocation retirement.
+        let guard = lease
+            .mutex
+            .as_ref()
+            .expect("registry lease owns its mutex until release")
+            .lock_arc()
+            .await;
+        DeviceRegistryMutationGuard {
+            _guard: guard,
+            _lease: lease,
+        }
+    }
+
+    /// Record one topology change touching the given users (pass BOTH
+    /// namespaces of an identity when known: a mapping change alters which
+    /// canonical record either key resolves to).
+    pub(crate) fn record<'a>(&self, users: impl IntoIterator<Item = &'a str>) {
+        self.record_change(users);
+    }
+
+    fn record_change<'a>(&self, users: impl IntoIterator<Item = &'a str>) {
+        // Fingerprinted before taking the lock: a refresh for a large group
+        // records hundreds of identifiers in one change, and hashing them is
+        // the bulk of the work.
+        self.record_index(MemberIndex::from_users(users));
+    }
+
+    pub(crate) fn record_index(&self, touched: MemberIndex) {
+        if touched.len() > TOPOLOGY_LOG_CAPACITY {
+            self.record_global();
+            return;
+        }
+        let touched = (!touched.is_empty()).then(|| ChangedMembers::new(touched));
+        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        let generation = self.generation.load(Ordering::Acquire) + 1;
+        // A change that touched nobody cannot invalidate a memo, so it needs
+        // no entry; the generation still moves so its writer's snapshot
+        // ordering is unchanged.
+        if let Some(touched) = touched {
+            log.fingerprints += touched.len();
+            log.entries.push_back((generation, touched));
+            while log.fingerprints > TOPOLOGY_LOG_CAPACITY
+                && let Some((evicted_gen, evicted)) = log.entries.pop_front()
+            {
+                log.fingerprints -= evicted.len();
+                log.floor = evicted_gen;
+            }
+        }
+        // Publish the generation only after the log holds the users, so a
+        // reader that observes the new generation can always find (or rule
+        // out) the corresponding entries.
+        self.generation.store(generation, Ordering::Release);
+    }
+
+    /// Record a registry mutation while holding its serialization guard, so a
+    /// refresh can compare-and-publish without a check/write race.
+    pub(crate) fn record_registry<'a>(
+        &self,
+        _guard: &DeviceRegistryMutationGuard<'_>,
+        users: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.record_change(users);
+    }
+
+    /// Record a change whose blast radius is unknown (bulk warm-up, cache
+    /// clear): bumps and poisons the scoped fast path so every memo
+    /// recomputes once.
+    pub(crate) fn record_global(&self) {
+        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        let generation = self.generation.load(Ordering::Acquire) + 1;
+        log.entries.clear();
+        log.fingerprints = 0;
+        log.floor = generation;
+        self.generation.store(generation, Ordering::Release);
+    }
+
+    /// Per-candidate form of [`unchanged_for`](Self::unchanged_for) for a
+    /// caller that can keep the untouched candidates and drop only the rest:
+    /// one lock acquisition answers every candidate, with `true` marking the
+    /// candidates a change after `since` touched. `None` means the log floor
+    /// passed `since`, so the touched set cannot be proven complete and the
+    /// caller must fail closed for the whole batch. Fingerprint collisions
+    /// only ever mark an extra candidate touched.
+    pub(crate) fn touched_since(
+        &self,
+        since: u64,
+        candidates: &[MemberIndex],
+    ) -> Option<Vec<bool>> {
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        if log.floor > since {
+            return None;
+        }
+        let mut touched_fingerprints = Vec::new();
+        for (_, touched) in log
+            .entries
+            .iter()
+            .rev()
+            .take_while(|(generation, _)| *generation > since)
+        {
+            touched_fingerprints.extend_from_slice(touched.fingerprints());
+        }
+        let touched = MemberIndex::from_fingerprints(touched_fingerprints);
+        Some(
+            candidates
+                .iter()
+                .map(|candidate| {
+                    candidate
+                        .fingerprints()
+                        .iter()
+                        .any(|&value| touched.contains_fingerprint(value))
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether every change after `since` only touched users outside
+    /// `members`. `false` on any doubt (log overflow past `since`, a
+    /// fingerprint collision), so callers recompute.
+    pub(crate) fn unchanged_for(&self, since: u64, members: &MemberIndex) -> bool {
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        if log.floor > since {
+            return false;
+        }
+        // Entries are in generation order, so the changes after `since` are
+        // a suffix.
+        log.entries
+            .iter()
+            .rev()
+            .take_while(|(generation, _)| *generation > since)
+            .all(|(_, touched)| !touched.intersects(members))
+    }
+}
+
+/// The device registry cache plus its topology tracker, fused so every write
+/// records the change. Reads are pass-through; the only write entry points
+/// are [`insert`](Self::insert), [`invalidate`](Self::invalidate) and the
+/// non-recording [`promote_guarded`](Self::promote_guarded), whose caller
+/// orders the DB fallback under the registry guard.
+pub(crate) struct DeviceRegistryCache {
+    cache: crate::cache_store::TypedCache<Arc<str>, Arc<wacore::store::traits::DeviceListRecord>>,
+    topology: Arc<DeviceTopology>,
+}
+
+impl DeviceRegistryCache {
+    #[cfg(test)]
+    pub(crate) fn local_for_tests(
+        &self,
+    ) -> Option<&crate::cache::Cache<Arc<str>, Arc<wacore::store::traits::DeviceListRecord>>> {
+        self.cache.local_for_tests()
+    }
+
+    pub(crate) fn new(
+        cache: crate::cache_store::TypedCache<
+            Arc<str>,
+            Arc<wacore::store::traits::DeviceListRecord>,
+        >,
+        topology: Arc<DeviceTopology>,
+    ) -> Self {
+        Self { cache, topology }
+    }
+
+    pub(crate) async fn get(
+        &self,
+        key: &str,
+    ) -> Option<Arc<wacore::store::traits::DeviceListRecord>> {
+        self.cache.get(key).await
+    }
+
+    /// Write a record and log the touched users. `touched` carries the keys
+    /// whose answers change (canonical key, plus the original alias when the
+    /// canonical flipped).
+    pub(crate) async fn insert<'a>(
+        &self,
+        guard: &DeviceRegistryMutationGuard<'_>,
+        key: Arc<str>,
+        record: Arc<wacore::store::traits::DeviceListRecord>,
+        touched: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.cache.insert(key, record).await;
+        self.topology.record_registry(guard, touched);
+    }
+
+    /// Batched [`insert`](Self::insert): every record lands in the cache and
+    /// the batch is logged as ONE topology change. A usync response for a
+    /// large group is hundreds of records; recorded one at a time they were
+    /// hundreds of generation bumps and lock round trips, and enough log
+    /// entries to overflow it, so a refresh that touched one group forced
+    /// every other group's memo to recompute.
+    pub(crate) async fn insert_batch<'a>(
+        &self,
+        guard: &DeviceRegistryMutationGuard<'_>,
+        records: impl IntoIterator<Item = (Arc<str>, Arc<wacore::store::traits::DeviceListRecord>)>,
+        touched: impl IntoIterator<Item = &'a str>,
+    ) {
+        for (key, record) in records {
+            self.cache.insert(key, record).await;
+        }
+        self.topology.record_registry(guard, touched);
+    }
+
+    pub(crate) async fn invalidate(&self, guard: &DeviceRegistryMutationGuard<'_>, key: &str) {
+        self.cache.invalidate(key).await;
+        self.topology.record_registry(guard, [key]);
+    }
+
+    /// The publication worker releases all guards before invoking host code,
+    /// then revalidates cache absence and records the eviction under Registry.
+    pub(crate) async fn evict_before_identity_update(
+        &self,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<()> {
+        self.cache.try_invalidate(key).await
+    }
+
+    /// Require confirmed raw absence, propagating host failures and counting
+    /// malformed stored bytes as present.
+    pub(crate) async fn is_absent_after_eviction(
+        &self,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<bool> {
+        Ok(!self.cache.contains_key_checked(key).await?)
+    }
+
+    /// Fill the local tier from the durable row without changing topology.
+    /// Custom stores receive authoritative writes only: invoking their set
+    /// callback here can reenter an uncached read and wait on our Registry guard.
+    pub(crate) async fn promote_guarded(
+        &self,
+        _guard: &DeviceRegistryMutationGuard<'_>,
+        key: Arc<str>,
+        record: Arc<wacore::store::traits::DeviceListRecord>,
+    ) {
+        self.cache.insert_local(key, record).await;
+    }
+
+    /// Preserve the original fixture seed, which bypasses publication admission.
+    /// Keep benchmark setup independent of registry admission and its allocation.
+    /// Production DB fills use the guarded, ordered path.
+    #[cfg(feature = "bench-harness")]
+    pub(crate) async fn promote(
+        &self,
+        key: Arc<str>,
+        record: Arc<wacore::store::traits::DeviceListRecord>,
+    ) {
+        self.cache.insert(key, record).await;
+    }
+
+    /// Approximate entry count plus estimated retained bytes. Bytes are `0`
+    /// when backed by a custom store (entries live outside this process).
+    pub(crate) async fn memory_stats(&self) -> wacore::stats::CollectionStats {
+        use wacore::stats::HeapSize;
+        // The key is the record's own `user` string, one allocation shared
+        // between them, so only `heap_bytes` counts it.
+        self.cache.memory_stats(|_k, v| v.heap_bytes()).await
+    }
+
+    /// Sweep expired records (in-process backend only; a custom store expires
+    /// its own). Driven by [`Client::run_cache_maintenance`].
+    ///
+    /// [`Client::run_cache_maintenance`]: crate::client::Client::run_cache_maintenance
+    pub(crate) async fn run_pending_tasks(&self) {
+        self.cache.run_pending_tasks().await;
+    }
+
+    /// Test-only clone of the backing custom store.
+    #[cfg(test)]
+    pub(crate) fn custom_store_for_tests(
+        &self,
+    ) -> Option<Arc<dyn wacore::store::cache::CacheStore>> {
+        self.cache.custom_store_for_tests()
+    }
+
+    /// Test-only raw write that bypasses topology recording, for fixture
+    /// seeding and for proving that memo hits really are hits (a raw change
+    /// must be served stale).
+    #[cfg(test)]
+    pub(crate) async fn raw_insert_for_tests(
+        &self,
+        key: Arc<str>,
+        record: Arc<wacore::store::traits::DeviceListRecord>,
+    ) {
+        self.cache.insert(key, record).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn raw_invalidate_for_tests(&self, key: &str) {
+        self.cache.invalidate(key).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeviceTopology, MemberIndex, TOPOLOGY_LOG_CAPACITY};
+
+    /// Concurrent cancellation of the final queued users must clear the weak
+    /// header after their strong references disappear under admission.
+    #[test]
+    fn registry_mutex_concurrent_lease_retirement_releases_the_header() {
+        for _ in 0..16 {
+            let slot = super::RegistryMutexSlot::new(std::sync::Weak::new());
+            let mutex = std::sync::Arc::new(async_lock::Mutex::new(()));
+            *slot.lock().unwrap() = std::sync::Arc::downgrade(&mutex);
+            let leases: Vec<_> = (0..8)
+                .map(|_| super::RegistryMutexLease {
+                    slot: &slot,
+                    mutex: Some(mutex.clone()),
+                })
+                .collect();
+            drop(mutex);
+            let start = std::sync::Barrier::new(leases.len());
+            std::thread::scope(|scope| {
+                for lease in leases {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        drop(lease);
+                    });
+                }
+            });
+            assert!(std::sync::Weak::ptr_eq(
+                &slot.lock().unwrap(),
+                &std::sync::Weak::new()
+            ));
+        }
+    }
+
+    /// A queued read shares the writer's mutex through its ACK; the final
+    /// release must retire the mutex and event rather than retain their header.
+    #[tokio::test]
+    async fn registry_mutex_retires_after_the_last_queued_operation() {
+        let topology = DeviceTopology::new();
+        let first = topology.lock_registry().await;
+        let mut waiting = Box::pin(topology.lock_registry());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .unwrap();
+        assert!(
+            topology
+                .registry_mutation
+                .lock()
+                .unwrap()
+                .upgrade()
+                .is_some()
+        );
+        drop(second);
+        assert!(std::sync::Weak::ptr_eq(
+            &topology.registry_mutation.lock().unwrap(),
+            &std::sync::Weak::new()
+        ));
+    }
+
+    /// Cancelling the final notified waiter must release its lease and weak
+    /// header even when it never polls again after the writer unlocks.
+    #[tokio::test]
+    async fn registry_mutex_retires_when_a_notified_waiter_is_cancelled() {
+        let topology = DeviceTopology::new();
+        let first = topology.lock_registry().await;
+        let mut waiting = Box::pin(topology.lock_registry());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(first);
+        drop(waiting);
+        assert!(std::sync::Weak::ptr_eq(
+            &topology.registry_mutation.lock().unwrap(),
+            &std::sync::Weak::new()
+        ));
+        drop(topology.lock_registry().await);
+        assert!(std::sync::Weak::ptr_eq(
+            &topology.registry_mutation.lock().unwrap(),
+            &std::sync::Weak::new()
+        ));
+    }
+
+    /// A cancelled acquisition must neither retire an active mutex nor consume
+    /// the notification needed by another queued operation.
+    #[tokio::test]
+    async fn registry_mutex_cancellation_preserves_the_remaining_waiter() {
+        let topology = DeviceTopology::new();
+        let first = topology.lock_registry().await;
+        let mut cancelled = Box::pin(topology.lock_registry());
+        let mut waiting = Box::pin(topology.lock_registry());
+        assert!(futures::poll!(cancelled.as_mut()).is_pending());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(cancelled);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(first);
+        let last = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .unwrap();
+        drop(last);
+        assert!(std::sync::Weak::ptr_eq(
+            &topology.registry_mutation.lock().unwrap(),
+            &std::sync::Weak::new()
+        ));
+    }
+
+    fn members(users: &[&str]) -> MemberIndex {
+        MemberIndex::from_users(users.iter().copied())
+    }
+
+    /// The whole point of the log: a memo whose generation went stale proves
+    /// none of the changed users are in its group and re-stamps itself.
+    #[test]
+    fn an_unrelated_change_leaves_a_memo_provably_clean() {
+        let topology = DeviceTopology::new();
+        let stamped = topology.current();
+        topology.record(["someone-else"]);
+
+        assert!(topology.current() > stamped, "the generation must advance");
+        assert!(topology.unchanged_for(stamped, &members(&["member"])));
+        assert!(
+            !topology.unchanged_for(stamped, &members(&["someone-else"])),
+            "a change touching a member cannot be proven clean"
+        );
+    }
+
+    /// Growing into the bound must not raise it: past the cap the log evicts,
+    /// and an evicted generation lifts the floor so anything older recomputes.
+    #[test]
+    fn overflowing_the_bound_evicts_and_poisons_older_generations() {
+        let topology = DeviceTopology::new();
+        let stamped = topology.current();
+        for i in 0..TOPOLOGY_LOG_CAPACITY + 10 {
+            topology.record([format!("user-{i}").as_str()]);
+        }
+
+        let held = topology.log.lock().unwrap().fingerprints;
+        assert!(
+            held <= TOPOLOGY_LOG_CAPACITY,
+            "the log grew past its bound: {held} fingerprints"
+        );
+        assert!(
+            !topology.unchanged_for(stamped, &members(&[])),
+            "a generation behind the floor cannot be proven clean"
+        );
+        // Everything still in the log stays answerable, which is what the
+        // eviction is trading the old entries for.
+        let floor = topology.log.lock().unwrap().floor;
+        assert!(topology.unchanged_for(floor, &members(&["absent"])));
+    }
+
+    /// One change over many users is one log entry costing one fingerprint
+    /// per user: a refresh for a large group must fit without evicting the
+    /// changes before it, or every memo older than the refresh recomputes.
+    #[test]
+    fn a_large_batch_is_one_change_and_fits() {
+        let topology = DeviceTopology::new();
+        topology.record(["earlier"]);
+        let stamped = topology.current();
+        let refreshed: Vec<String> = (0..768).map(|i| format!("member-{i}")).collect();
+        topology.record(refreshed.iter().map(String::as_str));
+
+        assert_eq!(topology.current(), stamped + 1, "one bump for the batch");
+        assert_eq!(topology.log.lock().unwrap().entries.len(), 2);
+        assert!(topology.unchanged_for(stamped, &members(&["unrelated"])));
+        assert!(!topology.unchanged_for(stamped, &members(&["member-500"])));
+        // The change before the batch is still in the log, so a memo stamped
+        // before it is still provably clean of both.
+        assert!(topology.unchanged_for(stamped - 1, &members(&["unrelated"])));
+    }
+
+    /// A single change larger than the whole bound cannot be kept: it lifts
+    /// the floor to its own generation, so every memo older than it recomputes
+    /// and one stamped after it is unaffected.
+    #[test]
+    fn an_oversized_change_poisons_only_what_precedes_it() {
+        let topology = DeviceTopology::new();
+        let stamped = topology.current();
+        let huge: Vec<String> = (0..TOPOLOGY_LOG_CAPACITY + 1)
+            .map(|i| format!("member-{i}"))
+            .collect();
+        topology.record(huge.iter().map(String::as_str));
+
+        assert!(!topology.unchanged_for(stamped, &members(&[])));
+        assert!(topology.unchanged_for(topology.current(), &members(&["member-1"])));
+        assert_eq!(topology.log.lock().unwrap().fingerprints, 0);
+    }
+
+    /// A global change clears the log, so the generations it published must
+    /// still be readable as "recompute" rather than as an empty (clean) log.
+    #[test]
+    fn a_global_change_poisons_every_earlier_generation() {
+        let topology = DeviceTopology::new();
+        topology.record(["a"]);
+        let stamped = topology.current();
+        topology.record_global();
+
+        assert!(topology.log.lock().unwrap().entries.is_empty());
+        assert!(
+            !topology.unchanged_for(stamped, &members(&[])),
+            "an emptied log must not read as nothing having changed"
+        );
+        assert!(topology.unchanged_for(topology.current(), &members(&["a"])));
+    }
+
+    /// The per-candidate form partitions one batch: only the candidates a
+    /// change touched report `true`, including one reached through an alias.
+    #[test]
+    fn touched_since_partitions_candidates_in_one_probe() {
+        let topology = DeviceTopology::new();
+        let stamped = topology.current();
+        topology.record(["changed"]);
+        topology.record(["also-changed"]);
+
+        let candidates = [
+            members(&["stable"]),
+            members(&["changed"]),
+            members(&["stable-alias", "also-changed"]),
+        ];
+        assert_eq!(
+            topology.touched_since(stamped, &candidates).unwrap(),
+            [false, true, true]
+        );
+        assert_eq!(
+            topology
+                .touched_since(topology.current(), &candidates)
+                .unwrap(),
+            [false, false, false],
+            "changes at or before the stamp are not reported"
+        );
+    }
+
+    /// A floor past the stamp means the touched set is unprovable, so every
+    /// candidate fails closed instead of reporting a partial partition.
+    #[test]
+    fn touched_since_fails_closed_past_the_log_floor() {
+        let topology = DeviceTopology::new();
+        let stamped = topology.current();
+        topology.record(["changed"]);
+        topology.record_global();
+
+        assert_eq!(
+            topology.touched_since(stamped, &[members(&["stable"])]),
+            None
+        );
+        assert_eq!(
+            topology
+                .touched_since(topology.current(), &[members(&["stable"])])
+                .unwrap(),
+            [false]
+        );
+    }
+}

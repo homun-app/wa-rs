@@ -1,16 +1,13 @@
-use wa_rs_binary::builder::NodeBuilder;
-use wa_rs_binary::marshal::{marshal, unmarshal_ref};
+use wacore_binary::builder::NodeBuilder;
+use wacore_binary::marshal::{marshal, unmarshal_packed_ref, unmarshal_ref};
 
 #[test]
 fn test_simple_node_roundtrip_with_ref() {
     let original_node = NodeBuilder::new("test").build();
 
-    // marshal() adds a leading flag byte (0 for uncompressed)
     let marshaled_with_flag = marshal(&original_node).expect("Marshal failed");
-
-    // unmarshal_ref() expects the data *without* the flag byte.
-    // It returns a borrowed `NodeRef`.
-    let unmarshaled_ref = unmarshal_ref(&marshaled_with_flag[1..]).expect("unmarshal_ref failed");
+    let unmarshaled_ref =
+        unmarshal_packed_ref(&marshaled_with_flag).expect("unmarshal_packed_ref failed");
 
     // Convert the borrowed `NodeRef` back to an owned `Node` for comparison.
     assert_eq!(original_node, unmarshaled_ref.to_owned());
@@ -24,30 +21,30 @@ fn test_node_with_attributes_and_content_with_ref() {
         .build();
 
     let marshaled_with_flag = marshal(&original_node).expect("Marshal failed");
-    let unmarshaled_ref = unmarshal_ref(&marshaled_with_flag[1..]).expect("unmarshal_ref failed");
+    let unmarshaled_ref =
+        unmarshal_packed_ref(&marshaled_with_flag).expect("unmarshal_packed_ref failed");
 
     assert_eq!(original_node, unmarshaled_ref.to_owned());
 }
 
 #[test]
-#[allow(deprecated)]
 fn test_attr_parser_ref_zero_copy_access() {
     let original_node = NodeBuilder::new("iq")
         .attrs([("xmlns", "test"), ("type", "result"), ("id", "123")])
         .build();
 
     let marshaled_with_flag = marshal(&original_node).expect("Marshal failed");
-    let node_ref = unmarshal_ref(&marshaled_with_flag[1..]).expect("unmarshal_ref failed");
+    let node_ref = unmarshal_packed_ref(&marshaled_with_flag).expect("unmarshal_packed_ref failed");
 
-    let mut parser = node_ref.attr_parser();
-    assert_eq!(parser.string("xmlns"), "test");
-    assert_eq!(parser.optional_string("type"), Some("result"));
+    let mut parser = node_ref.attrs();
+    assert_eq!(parser.optional_string("xmlns").as_deref(), Some("test"));
+    assert_eq!(parser.optional_string("type").as_deref(), Some("result"));
     assert!(parser.ok());
     parser
         .finish()
         .expect("Expected parser to finish without errors");
 
-    let mut parser_with_error = node_ref.attr_parser();
+    let mut parser_with_error = node_ref.attrs();
     assert!(!parser_with_error.bool("missing"));
     assert!(parser_with_error.finish().is_err());
 }
@@ -62,7 +59,8 @@ fn test_node_with_children_with_ref() {
         .build();
 
     let marshaled_with_flag = marshal(&parent_node).expect("Marshal failed");
-    let unmarshaled_ref = unmarshal_ref(&marshaled_with_flag[1..]).expect("unmarshal_ref failed");
+    let unmarshaled_ref =
+        unmarshal_packed_ref(&marshaled_with_flag).expect("unmarshal_packed_ref failed");
 
     assert_eq!(parent_node, unmarshaled_ref.to_owned());
 }
@@ -83,16 +81,14 @@ fn test_unmarshal_ref_known_good_data() {
         node_ref
             .get_attr("location")
             .expect("test data should be valid")
-            .as_str()
-            .expect("location should be a string"),
+            .as_str(),
         "frc"
     );
     assert_eq!(
         node_ref
             .get_attr("props")
             .expect("test data should be valid")
-            .as_str()
-            .expect("props should be a string"),
+            .as_str(),
         "27"
     );
 }
@@ -114,7 +110,7 @@ fn test_unmarshal_ref_leftover_data_error() {
 
     if let Err(e) = result {
         match e {
-            wa_rs_binary::BinaryError::LeftoverData(n) => assert_eq!(n, 3),
+            wacore_binary::BinaryError::LeftoverData(n) => assert_eq!(n, 3),
             _ => panic!("Expected LeftoverData error, got {e:?}"),
         }
     }

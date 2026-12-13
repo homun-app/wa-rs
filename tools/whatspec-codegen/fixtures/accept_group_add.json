@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 1,
+  "whatspecRev": "2ff44531865451b99cf2840cbe9670d4eef3f8ef",
+  "waVersion": "2.3000.1054751086",
+  "setHash": "a2fcddddfcfa3fd73d880c9d6e625923c91ab2da89c9b39f5f060d8fffd955d1",
+  "archiveSha256": "4b690aa5aef47e269d72c6e32ffba2045c7b0f97b5eac2393e84ef85fd05609c",
+  "asset": "https://github.com/oxidezap/whatspec/releases/download/bundle-store/bundles-2.3000.1054751086-a2fcddddfcfa3fd73d880c9d6e625923c91ab2da89c9b39f5f060d8fffd955d1.tar.xz",
+  "modules": [
+    {
+      "name": "WASmaxGroupsAcceptGroupAddRPC",
+      "bundleSha256": "5022cb88fc6b1cc260c97bcb81d0f4a8b577aaed1aa763556fc3831375934e61",
+      "startByte": 19,
+      "endByte": 6039,
+      "moduleSha256": "c77a0cebff45cb0caa69d48bafc71942911370b3d8dc35ce3b228d489bd7c4ac"
+    },
+    {
+      "name": "WASmaxParseUtils",
+      "bundleSha256": "581d9f49e50e896f381cc221f85eeb9655ab09b5ec2135ef2bc0762f24fde13a",
+      "startByte": 79568,
+      "endByte": 86309,
+      "moduleSha256": "972c3f403bc0588e2060897999b16426511d058165bd7b602dc6869eb6718889"
+    }
+  ],
+  "successContracts": [
+    {
+      "tag": "AcceptGroupAddResponseGroupJoinRequestSuccess",
+      "moduleName": "WASmaxGroupsAcceptGroupAddRPC",
+      "kind": "success",
+      "assertions": [
+        {
+          "kind": "tag",
+          "name": "iq"
+        },
+        {
+          "kind": "reference",
+          "name": "id",
+          "referencePath": [
+            "id"
+          ]
+        },
+        {
+          "kind": "reference",
+          "name": "from",
+          "referencePath": [
+            "to"
+          ]
+        },
+        {
+          "kind": "attr",
+          "name": "type",
+          "value": "result"
+        },
+        {
+          "kind": "child",
+          "name": "membership_approval_request"
+        }
+      ],
+      "fields": [
+        {
+          "method": "attrString",
+          "name": "type",
+          "wireName": "type",
+          "type": "string",
+          "parserRequired": true,
+          "literalValue": "result"
+        }
+      ]
+    },
+    {
+      "tag": "AcceptGroupAddResponseSuccess",
+      "moduleName": "WASmaxGroupsAcceptGroupAddRPC",
+      "kind": "success",
+      "assertions": [
+        {
+          "kind": "tag",
+          "name": "iq"
+        },
+        {
+          "kind": "reference",
+          "name": "id",
+          "referencePath": [
+            "id"
+          ]
+        },
+        {
+          "kind": "reference",
+          "name": "from",
+          "referencePath": [
+            "to"
+          ]
+        },
+        {
+          "kind": "attr",
+          "name": "type",
+          "value": "result"
+        }
+      ],
+      "fields": [
+        {
+          "method": "attrString",
+          "name": "type",
+          "wireName": "type",
+          "type": "string",
+          "parserRequired": true,
+          "literalValue": "result"
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "name": "absent",
+      "children": [],
+      "scalar": false,
+      "expected": "Success"
+    },
+    {
+      "name": "unique",
+      "children": [
+        "membership_approval_request"
+      ],
+      "scalar": false,
+      "expected": "GroupJoinRequestSuccess"
+    },
+    {
+      "name": "duplicate",
+      "children": [
+        "membership_approval_request",
+        "membership_approval_request"
+      ],
+      "scalar": false,
+      "expected": "Success"
+    },
+    {
+      "name": "unknown",
+      "children": [
+        "future"
+      ],
+      "scalar": false,
+      "expected": "Success"
+    },
+    {
+      "name": "unique_with_unknown",
+      "children": [
+        "future",
+        "membership_approval_request"
+      ],
+      "scalar": false,
+      "expected": "GroupJoinRequestSuccess"
+    },
+    {
+      "name": "unknown_between_duplicates",
+      "children": [
+        "membership_approval_request",
+        "future",
+        "membership_approval_request"
+      ],
+      "scalar": false,
+      "expected": "Success"
+    },
+    {
+      "name": "scalar",
+      "children": [],
+      "scalar": true,
+      "expected": "Success"
+    }
+  ]
+}

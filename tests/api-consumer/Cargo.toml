@@ -1,0 +1,190 @@
+# Kept outside the root workspace: dev-dependency feature unification must not
+# make a minimal downstream profile compile by accident.
+[package]
+name = "api-consumer"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+autobins = false
+
+[workspace]
+resolver = "3"
+
+[features]
+default = []
+core = ["dep:anyhow"]
+contracts = ["wacore/test-util"]
+sdk-deps = ["dep:whatsapp-rust", "dep:anyhow", "anyhow/std"]
+sdk = ["sdk-deps"]
+native = ["sdk", "whatsapp-rust/tokio-runtime", "dep:tokio", "dep:anyhow", "anyhow/std", "dep:async-channel", "dep:async-trait"]
+native-default = ["native", "whatsapp-rust/default"]
+event-fixtures = ["native", "whatsapp-rust/bench-harness"]
+plugins = ["sdk", "whatsapp-rust/plugins"]
+mobile-core = ["sdk", "whatsapp-rust/mobile-core"]
+mobile-ports = ["mobile-core", "dep:async-trait", "dep:anyhow", "anyhow/std", "dep:rand"]
+mobile-execution = ["mobile-ports", "js", "dep:wasm-bindgen-test"]
+mobile-transport-native = ["mobile-core", "whatsapp-rust/mobile-transport-native"]
+voip-control = ["sdk", "whatsapp-rust/voip-control"]
+voip-runtime = ["voip-control", "whatsapp-rust/voip-runtime"]
+voip-mlow = ["voip-control", "whatsapp-rust/voip-mlow"]
+requests = ["sdk-deps"]
+js = ["wacore/js"]
+runtime-execution = ["voip-control", "js", "dep:wasm-bindgen-test"]
+sqlite = ["sdk", "whatsapp-rust/sqlite-storage", "dep:whatsapp-rust-sqlite-storage", "dep:tokio"]
+wasm-execution = ["sqlite", "js", "whatsapp-rust-sqlite-storage/test-util", "dep:getrandom", "dep:rand", "dep:portable-atomic", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-test"]
+
+proto-owned-literal = ["sdk"]
+proto-untrusted-owned-view = ["sdk"]
+proto-view-literal = ["sdk"]
+proto-exhaustive-enum = ["sdk"]
+proto-exhaustive-oneof = ["sdk"]
+proto-exhaustive-view-oneof = ["sdk"]
+
+removed-video-state = ["voip-control"]
+
+old-image-literal = ["sdk"]
+
+old-video-literal = ["sdk"]
+
+old-document-literal = ["sdk"]
+
+old-audio-literal = ["sdk"]
+
+old-catalog-literal = ["sdk"]
+
+old-collection-literal = ["sdk"]
+
+old-cache-config-literal = ["sdk"]
+
+old-cache-entry-literal = ["sdk"]
+
+old-cache-stores-literal = ["sdk"]
+
+exhaustive-product-availability = ["sdk"]
+
+old-message-id-string = ["sdk"]
+
+old-revoke-string = ["sdk"]
+
+wrong-message-id-domain = ["sdk"]
+
+wrong-stanza-id-domain = ["sdk"]
+
+old-options-literal = ["sdk"]
+
+group-notification-literal = []
+group-participant-literal = []
+group-action-literal = []
+group-action-exact-pattern = []
+group-action-exhaustive = []
+
+[dependencies]
+waproto = { path = "../../waproto", default-features = false }
+anyhow = { version = "1", default-features = false, optional = true }
+async-trait = { version = "0.1.91", optional = true }
+rand = { version = "0.10", optional = true }
+wacore = { path = "../../wacore", default-features = false }
+wacore-binary = { path = "../../wacore/binary" }
+whatsapp-rust = { path = "../..", default-features = false, optional = true }
+futures = { version = "0.3", features = ["executor"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+async-channel = { version = "2.5", optional = true }
+tokio = { version = "1.53.1", features = ["macros", "rt", "time"], optional = true }
+whatsapp-rust-sqlite-storage = { path = "../../storages/sqlite-storage", default-features = false, features = ["bundled-sqlite"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+whatsapp-rust-sqlite-storage = { path = "../../storages/sqlite-storage", default-features = false, features = ["wasm-test"], optional = true }
+getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
+portable-atomic = { version = "1", default-features = false, features = ["fallback"], optional = true }
+js-sys = { version = "=0.3.106", optional = true }
+wasm-bindgen = { version = "=0.2.129", optional = true }
+wasm-bindgen-test = { version = "=0.3.79", optional = true }
+
+[[test]]
+name = "durability_probe"
+path = "tests/durability_probe.rs"
+required-features = ["wasm-execution"]
+
+[[test]]
+name = "sqlite_timer"
+path = "tests/sqlite_timer.rs"
+required-features = ["wasm-execution"]
+
+[[bin]]
+name = "encapsulation_probe"
+path = "src/encapsulation/size_probe.rs"
+required-features = ["sdk"]
+
+[[bin]]
+name = "events"
+path = "src/events/probe.rs"
+required-features = ["sdk"]
+
+[[bin]]
+name = "event_kinds"
+path = "src/event_kinds/probe.rs"
+required-features = ["sdk"]
+
+[[bin]]
+name = "lifecycle_graph"
+path = "src/lifecycle_graph/probe.rs"
+required-features = ["sdk"]
+
+[[bin]]
+name = "mex_probe"
+path = "src/mex/size_probe.rs"
+required-features = ["sdk"]
+
+[[bin]]
+name = "pictures"
+path = "src/pictures/probe.rs"
+required-features = ["sdk"]
+
+[[bin]]
+name = "requests_probe"
+path = "src/requests/size_probe.rs"
+required-features = ["sdk-deps"]
+
+[[bin]]
+name = "voip_control"
+path = "src/voip_control/probe.rs"
+required-features = ["voip-control"]
+
+[[bin]]
+name = "groups_lookup_probe"
+path = "src/groups_lookup/size_probe.rs"
+required-features = ["sdk"]
+
+[[bin]]
+name = "sqlite"
+path = "src/sqlite/probe.rs"
+required-features = ["sqlite"]
+
+[[bin]]
+name = "download_probe"
+path = "src/download/size_probe.rs"
+required-features = ["core"]
+
+[[test]]
+name = "event_delivery"
+path = "../event_delivery_public.rs"
+required-features = ["event-fixtures"]
+
+[[test]]
+name = "local_runtime"
+path = "tests/local_runtime.rs"
+required-features = ["runtime-execution"]
+
+[[bin]]
+name = "mobile_probe"
+path = "src/mobile_probe.rs"
+required-features = ["mobile-core"]
+
+[[test]]
+name = "mobile_workflow"
+path = "tests/mobile_workflow.rs"
+required-features = ["mobile-execution"]

@@ -1,3 +1,4 @@
+#![allow(clippy::print_stdout)]
 //! Pairing smoke test: fresh QR pairing + inbound message verification.
 //!
 //! This is the acceptance test for the post-Apr-24 server alignment
@@ -20,16 +21,15 @@
 //!   --fresh   delete the database before starting (new pairing)
 //!   [db-path] SQLite file to use (default: pairing_test.db)
 
-use chrono::Local;
 use log::info;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use wa_rs::bot::Bot;
-use wa_rs::store::SqliteStore;
-use wa_rs_core::proto_helpers::MessageExt;
-use wa_rs_core::types::events::Event;
-use wa_rs_tokio_transport::TokioWebSocketTransportFactory;
-use wa_rs_ureq_http::UreqHttpClient;
+use whatsapp_rust::bot::Bot;
+use whatsapp_rust::proto_helpers::MessageExt;
+use whatsapp_rust::store::SqliteStore;
+use whatsapp_rust::time::now_utc;
+use whatsapp_rust::types::message::MessageInfo;
+use whatsapp_rust::wacore::types::events::Event;
+use whatsapp_rust::waproto::whatsapp as wa;
 
 static QR_COUNT: AtomicU32 = AtomicU32::new(0);
 static INBOUND_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -62,7 +62,7 @@ fn print_qr(code: &str, timeout_secs: u64) {
     println!();
 }
 
-fn print_inbound(msg: &wa_rs_proto::whatsapp::Message, info: &wa_rs::types::message::MessageInfo) {
+fn print_inbound(msg: &wa::Message, info: &MessageInfo) {
     let n = INBOUND_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     let text = msg.text_content().unwrap_or("[non-text message]");
     println!();
@@ -97,7 +97,7 @@ async fn main() {
             writeln!(
                 buf,
                 "{} [{:<5}] {}",
-                Local::now().format("%H:%M:%S"),
+                now_utc().display_hms(),
                 record.level(),
                 record.args()
             )
@@ -124,41 +124,44 @@ async fn main() {
         info!("note: existing db — if it holds a session, expect \"Handshake complete (IK)\"");
     }
 
-    let backend = match SqliteStore::new(&db_path).await {
-        Ok(store) => Arc::new(store),
+    let backend = match SqliteStore::open(&db_path).await {
+        Ok(store) => store,
         Err(e) => {
             log::error!("failed to open SQLite backend: {e}");
             return;
         }
     };
-    let transport_factory = TokioWebSocketTransportFactory::new();
-    let http_client = UreqHttpClient::new();
     let db_path_for_banner = db_path.clone();
 
-    let mut bot = Bot::builder()
+    let bot = Bot::builder()
         .with_backend(backend)
-        .with_transport_factory(transport_factory)
-        .with_http_client(http_client)
         .on_event(move |event, _client| {
             let db_path_for_banner = db_path_for_banner.clone();
             async move {
-                match event {
-                    Event::PairingQrCode { code, timeout } => {
-                        print_qr(&code, timeout.as_secs());
+                match event.as_ref() {
+                    Event::PairingQrCode(qr) => {
+                        print_qr(&qr.code, qr.timeout.as_secs());
                     }
                     Event::Connected(_) => {
                         println!();
-                        println!("🎉 CONNECTED — pairing complete, session stored in {db_path_for_banner}");
+                        println!(
+                            "🎉 CONNECTED — pairing complete, session stored in {db_path_for_banner}"
+                        );
                         println!("   Now send a message to this number from another phone:");
                         println!("   watch for ✅ INBOUND MESSAGE lines below.");
                         println!("   Re-run without --fresh to test the IK reconnect path.");
                         println!();
                     }
-                    Event::Message(msg, info) => {
-                        print_inbound(&msg, &info);
+                    Event::Messages(batch) => {
+                        for inbound in batch {
+                            print_inbound(&inbound.message, &inbound.info);
+                        }
                     }
                     Event::PairError(e) => {
                         println!("❌ PAIR ERROR: {} — {}", e.error, e.platform);
+                    }
+                    Event::PairingCodeError(e) => {
+                        println!("❌ PAIRING CODE ERROR: {}", e.error);
                     }
                     Event::LoggedOut(_) => {
                         println!("❌ LOGGED OUT by the server.");
@@ -174,16 +177,17 @@ async fn main() {
         .await
         .expect("failed to build bot");
 
-    let bot_handle = bot.run().await.expect("bot failed to start");
+    let mut bot_handle = bot.spawn();
 
     println!("running — Ctrl-C to stop");
     tokio::select! {
-        _ = bot_handle => {
-            info!("bot task finished");
+        outcome = &mut bot_handle => {
+            info!("bot task finished: {outcome:?}");
         }
         _ = tokio::signal::ctrl_c() => {
-            info!("Ctrl-C received, disconnecting…");
-            bot.client().disconnect().await;
+            info!("Ctrl-C received, shutting down…");
+            let report = bot_handle.shutdown().await;
+            info!("shutdown outcome: {report:?}");
         }
     }
 

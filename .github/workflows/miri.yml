@@ -1,0 +1,119 @@
+permissions:
+  contents: read
+name: Miri
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call:
+
+concurrency:
+  # Grouped and scoped exactly as main.yml's concurrency block, for the reasons
+  # given there.
+  group: miri-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Override the repository's stable toolchain when invoking the interpreter.
+  RUSTUP_TOOLCHAIN: nightly-2026-06-16
+  # Keep in sync with PROTOC_VERSION in main.yml — env is per-workflow, so the
+  # value cannot be shared across files without a repo-level Actions variable.
+  PROTOC_VERSION: '3.25.3'
+  CARGO_INCREMENTAL: "0"
+  # Miri interprets MIR and never links, so the workspace's lld/ICF and
+  # rustflags buy nothing here; a set-but-empty RUSTFLAGS takes
+  # precedence over .cargo/config.toml.
+  RUSTFLAGS: ""
+
+jobs:
+  miri:
+    name: Miri (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    # Interpretation costs two orders of magnitude over native. The fixtures the
+    # gate covers are small by construction (the MB-scale zlib ones are
+    # `#[cfg_attr(miri, ignore)]`), but a cold sysroot build alone is minutes.
+    timeout-minutes: 30
+    strategy:
+      # Each leg is an independent UB question; one failing should not hide the
+      # verdict on the others.
+      fail-fast: false
+      matrix:
+        include:
+          # The retained OwnedView lifetime-erasure mechanism must keep its
+          # decoded borrows valid through moves, clones and destructor unwind.
+          - name: waproto (owned views)
+            cache-key: proto-owned-view
+            args: -p waproto --lib protobuf::owned_view::tests
+          # wacore-binary owns load-bearing `unsafe`: the
+          # `Yokeable` derive and `StableDeref` impl behind `OwnedNodeRef`
+          # (lifetime erasure over borrowed decode output) and the `set_len` over
+          # inflate's uninitialized spare capacity in `zlib_pool`. Both are
+          # invisible to clippy and to native tests — nothing observes the
+          # aliasing violation or the uninit read until it miscompiles.
+          #
+          # One leg, not two: the crate used to carry portable-SIMD scanners in
+          # the decoder/encoder alongside scalar fallbacks, so `--no-default-
+          # features` reached a genuinely different code path. The packed codec
+          # is table-driven scalar now and there is only one path to check.
+          - name: wacore-binary
+            cache-key: binary
+            args: -p wacore-binary --lib
+          # No `unsafe` of its own, but it drives wacore-binary's zero-copy
+          # decode over real Noise frames and pulls the crypto stack
+          # (aes/sha2/curve25519), whose unsafe backends this exercises.
+          #
+          # wacore-appstate is deliberately absent: `inout` 0.2.2's
+          # `PaddedInOutBuf::into_out` invalidates the `&mut [u8]` that `cbc`'s
+          # `encrypt_padded` still holds protected, which Miri rejects under
+          # Stacked Borrows. That is on the AES-CBC path every appstate record
+          # takes, so the leg cannot be green until the dependency is fixed —
+          # nothing in this workspace can make it so.
+          - name: wacore-noise
+            cache-key: noise
+            args: -p wacore-noise --lib
+          # Exercise address ownership in the production Signal runtime.
+          - name: wacore-libsignal (address)
+            cache-key: libsignal-address
+            args: -p wacore-libsignal --lib address
+          # Scoped allocation ownership must survive cross-thread frees, TLS
+          # teardown and unwinding without recursing through the allocator.
+          - name: whatsapp-rust (test_alloc)
+            cache-key: sdk-test-alloc
+            args: "-p whatsapp-rust --lib test_alloc::"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # Miri and its interpreted sysroot require nightly; keep every UB leg.
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          # rust-src is what `cargo miri setup` compiles the interpreter's
+          # sysroot from; installing `miri` does not pull it in.
+          components: miri, rust-src
+      # waproto is in the appstate/noise graphs, and its build script needs protoc.
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-miri-${{ matrix.cache-key }}
+          incremental: 'false'
+      - name: Cache the interpreted sysroot
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/miri
+          key: miri-sysroot-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Build Miri sysroot
+        run: mbx miri setup
+      # Default flags: Stacked Borrows, isolation on. Deliberately no
+      # -Zmiri-strict-provenance — `bytes` rebuilds its tagged `Shared` pointer
+      # out of an integer, which strict provenance rejects on sight and which is
+      # not the class of bug this gate is looking for.
+      - name: Run tests under Miri
+        run: mbx miri test ${{ matrix.args }}

@@ -1,598 +1,87 @@
-# wa-rs Development Instructions
-
-You are an expert Rust developer specializing in asynchronous networking, cryptography, and reverse-engineered protocols. Your goal is to assist in developing **wa-rs**, a high-quality async Rust client for the WhatsApp Web API.
-
-This is a fork of [whatsapp-rust](https://github.com/jlucaso1/whatsapp-rust) by João Lucas de Oliveira Lopes, which itself is a Rust port of the Go-based **whatsmeow** library.
-
----
-
-## 1. Architecture Overview
-
-The project is a Rust workspace split into these crates:
-
-- **wa-rs-core** (`wacore/`)
-  A platform-agnostic library containing core logic for the WhatsApp binary protocol, cryptography primitives, IQ protocol types, and state management traits.
-  It has **no runtime dependencies** on Tokio or specific databases.
-
-- **wa-rs-proto** (`waproto/`)
-  Houses the Protocol Buffers definitions (`whatsapp.proto`). It contains a `build.rs` script that uses **prost** to compile these definitions into Rust structs.
-
-- **wa-rs** (main crate, `src/`)
-  The main client implementation that integrates `wa-rs-core` with the Tokio runtime for asynchronous operations, SQLite for persistence, and provides the high-level client API.
-
-- **wa-rs-binary** (`wacore/binary/`) - WhatsApp binary protocol encoder/decoder
-- **wa-rs-derive** (`wacore/derive/`) - Derive macros (ProtocolNode, EmptyNode, StringEnum)
-- **wa-rs-libsignal** (`wacore/libsignal/`) - Signal Protocol (E2E encryption)
-- **wa-rs-noise** (`wacore/noise/`) - Noise Protocol (transport encryption)
-- **wa-rs-appstate** (`wacore/appstate/`) - App state synchronization
-- **wa-rs-sqlite-storage** (`storages/sqlite-storage/`) - SQLite storage backend
-- **wa-rs-tokio-transport** (`transports/tokio-transport/`) - Tokio WebSocket transport
-- **wa-rs-ureq-http** (`http_clients/ureq-client/`) - ureq HTTP client
-
-### Key Components
-
-- **Client** (`src/client.rs`): Orchestrates the connection lifecycle, event bus, and high-level operations.
-- **PersistenceManager** (`src/store/persistence_manager.rs`): Manages all state.
-- **Signal Protocol** (`wacore/libsignal/` & `src/store/signal*.rs`): E2E encryption via our Signal Protocol implementation.
-- **Socket & Handshake** (`src/socket/`, `src/handshake.rs`): Handles WebSocket connection and Noise Protocol handshake.
-
----
-
-## 2. Current Project State & Focus
-
-### Stable Features
-
-- QR code pairing and persistent sessions.
-- Connection management and automatic reconnection.
-- End-to-End encrypted one-on-one messaging (send/receive).
-- End-to-End encrypted group messaging (send/receive).
-- Media uploads and downloads (images, videos, documents, etc.), including all necessary encryption and decryption logic.
-
-### Changes from Upstream
-
-1. **Stable Rust support** - Removed `#![feature(portable_simd)]` and replaced SIMD optimizations with scalar implementations.
-2. **PairError event dispatch** - When pairing fails (socket timeout or error), the library dispatches `Event::PairError` instead of silently returning.
-
----
-
-## 3. Critical Patterns & Conventions
-
-- **State Management is Paramount**
-
-  - Never modify Device state directly.
-  - Use `DeviceCommand` + `PersistenceManager::process_command()`.
-  - For read-only, use `PersistenceManager::get_device_snapshot()`.
-
-- **Asynchronous Code**
-
-  - All I/O uses Tokio. Be mindful of race conditions.
-  - Use `Client::chat_locks` to serialize per-chat operations.
-  - **All blocking I/O (like `ureq` calls) and heavy CPU-bound tasks (like media encryption) MUST be wrapped in `tokio::task::spawn_blocking` to avoid stalling the async runtime.**
-
-- **Media Handling**
-
-  - Media operations are handled in `src/download.rs` and `src/upload.rs`.
-  - The `Downloadable` trait in `wacore/src/download.rs` provides a generic interface for any message type that contains downloadable media.
-  - The `MediaConn` struct (`src/mediaconn.rs`) is used to get the current media servers and auth tokens. Always refresh it if it's expired.
-
-- **Error Handling**
-
-  - Use `thiserror` for custom errors (`SocketError`, etc.).
-  - Use `anyhow::Error` for functions with multiple failure modes.
-  - Avoid `.unwrap()` and `.expect()` outside of tests and unrecoverable logic paths.
-
-- **Comments**
-  - Keep comments concise and actionable.
-  - Avoid narrating obvious code; prefer short summaries, invariants, or non-obvious behavior.
-
-- **Protocol Implementation**
-  - When in doubt, refer to the **whatsmeow** Go library as the source of truth.
-
----
-
-## 4. Key Files for Understanding
-
-- `src/client.rs`: Central hub of the client.
-- `src/store/persistence_manager.rs`: Gatekeeper of all state changes.
-- `src/message.rs`: Incoming message decryption pipeline.
-- `src/send.rs`: Outgoing message encryption pipeline.
-- `src/download.rs`: Media download logic.
-- `src/upload.rs`: Media upload logic.
-- `src/mediaconn.rs`: Media server connection management.
-- `src/features/`: High-level feature APIs (groups, blocking, etc.).
-- `wacore/src/iq/`: Type-safe IQ protocol types and specs.
-- `waproto/src/whatsapp.proto`: Source of all message structures.
-- `docs/captured-js/`: Captured WhatsApp Web JavaScript for reverse engineering.
-
----
-
-## 5. Feature Implementation Philosophy (WhatsApp Web-based)
-
-When adding a new feature, follow a repeatable flow that mirrors WhatsApp Web behavior while staying aligned with the project's architecture:
-
-1. **Identify the wire format first**
-   - Capture or locate the WhatsApp Web request/response for the feature.
-   - Extract the exact stanza structure: tags, attributes, and children.
-   - Treat this as the ground truth for what must be sent and parsed.
-
-2. **Map the feature to the right layer**
-   - **wa-rs-core**: protocol logic, state traits, cryptographic helpers, and data models that must be platform-agnostic.
-   - **wa-rs**: runtime orchestration, storage integration, and user-facing API.
-   - **wa-rs-proto**: protobuf structures only (avoid feature logic here).
-
-3. **Build minimal primitives before high-level APIs**
-   - Start with the smallest IQ/message builder that can successfully round-trip.
-   - Parse and validate the response path before adding options or convenience methods.
-
-4. **Keep state changes behind the PersistenceManager**
-   - If the feature touches device or chat state, use `DeviceCommand` and `PersistenceManager::process_command()`.
-   - For read access, use `get_device_snapshot()`.
-
-5. **Confirm concurrency requirements**
-   - Network I/O stays async.
-   - Blocking or heavy CPU work goes into `tokio::task::spawn_blocking`.
-   - Use `Client::chat_locks` to serialize per-chat operations when needed.
-
-6. **Add ergonomic API last**
-   - Once the protocol is stable, add ergonomic Rust builders, enums, and result types.
-   - Expose them via `src/features/mod.rs`.
-
-7. **Test and verify**
-   - Run `cargo fmt`, `cargo clippy --all-targets`, and `cargo test --all`.
-   - Use logging to compare with WhatsApp Web traffic where applicable.
-
-### Quick Structure Guide
-
-- **Protocol entry points**: `src/send.rs`, `src/message.rs`, `src/socket/`, `src/handshake.rs`
-- **Feature modules**: `src/features/`
-- **State + storage**: `src/store/` + `PersistenceManager`
-- **Core protocol & crypto**: `wacore/`
-- **Protobufs**: `waproto/`
-
----
-
-## 6. Type-Safe Protocol Node Architecture
-
-All protocol stanza builders should use the declarative, type-safe pattern defined in `wacore/src/iq/`. This architecture provides compile-time safety, validation, and clear separation between request building and response parsing.
-
-### Core Traits
-
-#### `ProtocolNode` (`wacore/src/protocol.rs`)
-
-Maps Rust structs to WhatsApp protocol nodes:
-
-```rust
-pub trait ProtocolNode: Sized {
-    fn tag(&self) -> &'static str;
-    fn into_node(self) -> Node;
-    fn try_from_node(node: &Node) -> Result<Self>;
-}
-```
-
-#### `IqSpec` (`wacore/src/iq/spec.rs`)
-
-Pairs IQ requests with their typed responses:
-
-```rust
-pub trait IqSpec {
-    type Response;
-    fn build_iq(&self) -> InfoQuery<'static>;
-    fn parse_response(&self, response: &Node) -> Result<Self::Response>;
-}
-```
-
-### Implementation Pattern
-
-1. **Define request struct with `ProtocolNode`**:
-
-```rust
-#[derive(Debug, Clone)]
-pub struct GroupQueryRequest {
-    pub request_type: String,
-}
-
-impl ProtocolNode for GroupQueryRequest {
-    fn tag(&self) -> &'static str { "query" }
-    fn into_node(self) -> Node {
-        NodeBuilder::new("query")
-            .attr("request", &self.request_type)
-            .build()
-    }
-    fn try_from_node(node: &Node) -> Result<Self> { /* ... */ }
-}
-```
-
-2. **Define response struct with `ProtocolNode`**:
-
-```rust
-pub struct GroupInfoResponse {
-    pub id: Jid,
-    pub subject: GroupSubject,
-    pub addressing_mode: AddressingMode,
-    pub participants: Vec<GroupParticipantResponse>,
-}
-
-impl ProtocolNode for GroupInfoResponse {
-    fn tag(&self) -> &'static str { "group" }
-    fn try_from_node(node: &Node) -> Result<Self> { /* parse from XML */ }
-    fn into_node(self) -> Node { /* ... */ }
-}
-```
-
-3. **Create IqSpec implementation**:
-
-```rust
-pub struct GroupQueryIq {
-    group_jid: Jid,
-}
-
-impl GroupQueryIq {
-    pub fn new(group_jid: &Jid) -> Self {
-        Self { group_jid: group_jid.clone() }
-    }
-}
-
-impl IqSpec for GroupQueryIq {
-    type Response = GroupInfoResponse;
-
-    fn build_iq(&self) -> InfoQuery<'static> {
-        InfoQuery::get(
-            GROUP_IQ_NAMESPACE,
-            self.group_jid.clone(),
-            Some(NodeContent::Nodes(vec![
-                GroupQueryRequest::default().into_node()
-            ])),
-        )
-    }
-
-    fn parse_response(&self, response: &Node) -> Result<Self::Response> {
-        GroupInfoResponse::try_from_node(response)
-    }
-}
-```
-
-4. **Use in feature code** (`src/features/`):
-
-```rust
-// Use client.execute() for simplified IQ handling
-let group_response = self.client.execute(GroupQueryIq::new(&jid)).await?;
-```
-
-### Validated Newtypes
-
-Use newtypes to enforce protocol constraints at compile time:
-
-```rust
-/// Group subject with WhatsApp's 100 character limit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GroupSubject(String);
-
-impl GroupSubject {
-    pub fn new(subject: impl Into<String>) -> Result<Self, anyhow::Error> {
-        let s = subject.into();
-        if s.len() > GROUP_SUBJECT_MAX_LENGTH {
-            return Err(anyhow!("subject exceeds {} chars", GROUP_SUBJECT_MAX_LENGTH));
-        }
-        Ok(Self(s))
-    }
-}
-```
-
-Constants from WhatsApp Web A/B props (`wacore/src/iq/groups.rs`):
-- `GROUP_SUBJECT_MAX_LENGTH`: 100 characters
-- `GROUP_DESCRIPTION_MAX_LENGTH`: 2048 characters
-- `GROUP_SIZE_LIMIT`: 257 participants
-
-### Strongly Typed Enums
-
-Replace stringly-typed attributes with enums using the `StringEnum` derive macro:
-
-```rust
-use wa_rs_core::StringEnum;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, StringEnum)]
-pub enum MemberAddMode {
-    #[str = "admin_add"]
-    AdminAdd,
-    #[str = "all_member_add"]
-    AllMemberAdd,
-}
-
-// Automatically generates:
-// - as_str() -> &'static str
-// - Display impl
-// - TryFrom<&str> impl
-// - Default impl (first variant, or use #[string_default])
-```
-
-For enums where the default should not be the first variant:
-
-```rust
-#[derive(Debug, Clone, Copy, PartialEq, Eq, StringEnum)]
-pub enum MembershipApprovalMode {
-    #[string_default]  // Mark this as default
-    #[str = "off"]
-    Off,
-    #[str = "on"]
-    On,
-}
-```
-
-### Derive Macros (Recommended)
-
-For simple nodes and enums, use the derive macros from `wa-rs-derive` (re-exported via `wa-rs-core`):
-
-```rust
-use wa_rs_core::{ProtocolNode, EmptyNode, StringEnum};
-
-// Empty node (tag only)
-#[derive(EmptyNode)]
-#[protocol(tag = "participants")]
-pub struct ParticipantsRequest;
-
-// Node with string attributes
-#[derive(ProtocolNode)]
-#[protocol(tag = "query")]
-pub struct QueryRequest {
-    #[attr(name = "request", default = "interactive")]
-    pub request_type: String,
-}
-
-// Enum with string representations
-#[derive(Debug, Clone, Copy, PartialEq, Eq, StringEnum)]
-pub enum BlocklistAction {
-    #[str = "block"]
-    Block,
-    #[str = "unblock"]
-    Unblock,
-}
-```
-
-**Available derive macros:**
-- `EmptyNode` - For nodes with only a tag (no attributes)
-- `ProtocolNode` - For nodes with string attributes
-- `StringEnum` - For enums with string representations (generates `as_str()`, `Display`, `TryFrom<&str>`, `Default`)
-
-**Benefits over manual implementations:**
-- Better IDE support (autocomplete, go-to-definition)
-- Clearer error messages from the compiler
-- Standard Rust derive pattern
-- Less boilerplate code
-
-### Declarative Macros (Legacy)
-
-> **Note**: Prefer derive macros (`EmptyNode`, `ProtocolNode`, `StringEnum`) for new code.
-
-For quick one-off definitions, declarative macros in `wacore/src/protocol.rs` are also available:
-
-```rust
-// Empty node
-define_empty_node!(
-    /// Wire format: `<participants/>`
-    pub struct ParticipantsRequest("participants")
-);
-
-// Node with attributes
-define_simple_node! {
-    /// Wire format: `<query request="interactive"/>`
-    pub struct QueryRequest("query") {
-        #[attr("request")]
-        pub request_type: String = "interactive",
-    }
-}
-```
-
-### Generic IQ Executor
-
-Use `Client::execute()` for simplified IQ request/response handling:
-
-```rust
-// Before: manual build + send + parse
-let spec = GroupQueryIq::new(&jid);
-let resp_node = client.send_iq(spec.build_iq()).await?;
-let response = spec.parse_response(&resp_node)?;
-
-// After: single execute() call
-let response = client.execute(GroupQueryIq::new(&jid)).await?;
-```
-
-**API Design Note**: IqSpec constructors should take `&Jid` instead of `Jid` to avoid forcing callers to clone. The clone happens inside the constructor:
-
-```rust
-impl UpdateBlocklistSpec {
-    pub fn block(jid: &Jid) -> Self {
-        Self { request: BlocklistItemRequest::block(jid) }
-    }
-}
-
-// Caller doesn't need to clone
-client.execute(UpdateBlocklistSpec::block(&jid)).await?;
-```
-
-### File Organization
-
-```
-wacore/src/iq/
-├── mod.rs          # Re-exports
-├── spec.rs         # IqSpec trait definition
-├── node.rs         # Helper functions (required_child, required_attr, optional_attr)
-├── groups.rs       # Group types, enums, newtypes, ProtocolNode & IqSpec impls
-└── blocklist.rs    # Blocklist types, ProtocolNode & IqSpec impls
-```
-
-Each feature file (e.g., `groups.rs`, `blocklist.rs`) contains:
-- Constants (namespaces, limits)
-- Enums with `StringEnum` derive
-- Request/Response structs with `ProtocolNode` impl
-- `IqSpec` implementations pairing requests with responses
-- Unit tests
-
-### Node Parsing Helpers
-
-Use helper functions from `wacore/src/iq/node.rs` for consistent parsing:
-
-```rust
-use wa_rs_core::iq::node::{required_child, required_attr, optional_attr, optional_jid};
-
-fn try_from_node(node: &Node) -> Result<Self> {
-    let id = required_attr(node, "id")?;           // Error if missing
-    let name = optional_attr(node, "name");         // Returns Option<&str>
-    let jid = optional_jid(node, "jid")?;           // Returns Result<Option<Jid>>
-    let child = required_child(node, "group")?;     // Error if missing
-    // ...
-}
-```
-
-### Benefits
-
-| Aspect | Before (Imperative) | After (Type-Safe) |
-|--------|---------------------|-------------------|
-| Attribute names | Raw strings, typo-prone | Compile-time checked |
-| Validation | Runtime, easy to forget | Enforced via newtypes |
-| Request/Response | Disconnected functions | Paired via `IqSpec` |
-| Wire format | Scattered in builders | Documented on types |
-| Refactoring | Find-and-replace | Compiler-assisted |
-
----
-
-## 7. Reverse Engineering Reference
-
-The `docs/captured-js/` directory contains captured WhatsApp Web JavaScript files. Use these to verify protocol implementations:
+# WhatsApp-Rust
+
+Rust implementation of the WhatsApp protocol: QR pairing, E2E encrypted messaging (1-on-1 + group), media, VoIP, connection management.
+
+Ground truth for protocol behavior is WhatsApp Web itself: query the structured [whatspec](https://github.com/oxidezap/whatspec) IR first, restore and inspect the exact locked raw bundle when it cannot answer, and treat **whatsmeow** (Go) and **Baileys** (TypeScript) as second opinions. See `agent_docs/wa_web_reference.md`.
+
+## Crates
+
+- **wacore** — platform-agnostic core: binary protocol, crypto, IQ types, state traits. No Tokio here. Browser WASM has maintained gates; ESP32 remains experimental. See `agent_docs/support.md` for qualified target/runtime/storage profiles.
+- **waproto** — statically generated protobuf codecs from `whatsapp.proto`.
+- **whatsapp-rust** — Tokio runtime, SQLite persistence (Diesel), high-level API.
+- **whatspec-codegen** (`tools/`) — build tooling, never published and outside `default-members`. Regenerates every whatspec-derived file in one pass from a pinned IR commit. Nothing links it.
+
+## Repository tasks
+
+Use `cargo xt --help` for descriptors, MLOW oracles and CI maintenance.
+The lightweight dispatcher and CI tasks live in `tools/xtask`; capture-backed
+tasks run in release through `tools/oracle-task`. Both stay outside default-members;
+`xtask-support` is local and shared with whatspec-codegen. The WhatsApp wasm
+host/specs live under `tools/oracle-*`; they use commit-pinned `unwasm-core`
+for static analysis and whatspec `wa-store` for capture transport. These tool
+members are excluded from `default-members`.
+Implement repository-owned executable code, including oracle drivers and task
+implementations, in Rust. Do not add Java, C, JavaScript, Python or Bash task
+implementations, or embed those implementations in Rust strings. External,
+separately pinned reference artifacts may still execute in their original runtime;
+keep their proprietary bytes out of Git. Documentation, Cargo/CI configuration,
+SQL migrations and protocol schemas retain their native declarative formats.
+Do not add runtime dependencies on these tools.
+
+## Build & verify
 
 ```bash
-# Search for blocklist-related code
-grep -r "blocklist" docs/captured-js/*.js
-
-# Find specific IQ namespace usage
-grep -r "xmlns.*blocklist\|xmlns.*w:g2" docs/captured-js/*.js
+cargo fmt --all
+cargo nextest run -p <touched crate> --lib              # fast local loop
+cargo clippy --workspace --all-targets -- -D warnings   # what CI enforces
 ```
 
-**Key patterns to look for:**
-- `xmlns: "namespace"` - IQ namespaces
-- `action: "value"` - Action attributes
-- `smax("tag", { attrs })` - Node construction
-- Module names like `WASmaxOutBlocklists*` - Outgoing request builders
-- Module names like `WASmaxInBlocklists*` - Incoming response parsers
+CI runs tests through [cargo-nextest](https://nexte.st) (`--profile ci`, config in `.config/nextest.toml`); install it from a [pre-built binary](https://nexte.st/docs/installation/pre-built-binaries/) to reproduce a CI failure locally. `cargo test` still works — with one gap in the other direction: nextest cannot run **doctests**, so CI runs `cargo test --doc` as its own step and a doc example you add is only covered there.
 
----
+Workspace clippy takes minutes — pushing and letting CI parallelize the matrix is usually faster. E2E tests (`cargo nextest run --profile e2e -p e2e-tests`) need the mock server running; see `agent_docs/testing.md`.
 
-## 8. Final Implementation Checks
+Touching `unsafe` — the `Yokeable`/`StableDeref` impls in `wacore-binary`'s `node.rs`, the `set_len` in `zlib_pool.rs` — means CI's Miri gate (`.github/workflows/miri.yml`) is what proves it, since neither clippy nor a native test observes an aliasing violation or an uninit read. Locally: `rustup component add --toolchain nightly-2026-06-16 miri rust-src && cargo +nightly-2026-06-16 miri test -p wacore-binary --lib`. Interpretation is ~100× native, so a fixture that only makes sense at hundreds of KB (zlib window refill, buffer growth) belongs behind `#[cfg_attr(miri, ignore)]` with a small twin that keeps the `unsafe` covered.
 
-Before finalizing a feature/fix, always run:
+## Gotchas
 
-- **Format**: `cargo fmt`
-- **Lint**: `cargo clippy --all-targets`
-- **Test**: `cargo test --all`
+Things that look correct and are not:
 
----
+- **Device state.** Never mutate `Device` directly, not even in tests — a write-lock mutation bypasses the cached snapshot. Mutate through `DeviceCommand` + `PersistenceManager::process_command()`; read through `get_device_snapshot()`, which returns a cached `Arc<Device>` (sync, refcount-cheap, safe per message) — hold it and borrow fields instead of cloning them. `modify_device_async()` scopes advanced adapters' `&mut Device` trait access while preserving snapshot and save publication, including on cancellation.
+- **Locks.** `session_locks` serializes Signal encrypt/decrypt per protocol address; `chat_lanes` (`ChatLane::enqueue_lock` in `src/client.rs`) serializes *incoming* processing per chat. Outgoing sends are deliberately not per-chat locked — WA Web doesn't lock them either.
+- **Wire-tagged enums.** Every protocol enum derives `WireEnum`, and its `#[wire = ...]` attribute is the single source of truth for the wire value. Do not also derive `serde::Serialize`/`Deserialize` or add `#[serde(rename_all)]` — the derive owns both. In tagged mode it generates a sibling `<Name>Tag`; parsers must dispatch on `<Name>Tag::try_from(node.tag.as_ref())` rather than string literals, so renaming a tag stays a one-attribute change. Modes and attributes: `agent_docs/architecture.md`.
+- **Event payloads are a frozen API.** Sealed with `#[non_exhaustive]` + `#[derive(bon::Builder)]` and constructed via `Type::builder()…build()`; a maybe-absent field is `Option<T>`, never an empty-string or zero sentinel. The full stability policy is the `Event` doc comment in `wacore/src/types/events.rs`.
+- **Generated files are generated, not edited.** Regenerate all domains together from the pinned whatspec commit; see `agent_docs/codegen.md`. Inspect the emitter and manifest for current catalog coverage. Unlisted protocol items belong in hand-written siblings.
+- **`whatsapp.proto` is not the whole persisted schema.** It comes from whatspec and is regenerated wholesale, so fields we persist but upstream does not declare live in `LOCAL_FIELDS` in `waproto/codegen/retained.rs`, spliced into the descriptor before static generation, and whole retained messages in `LOCAL_BLOCKS` in the codegen's proto emitter. Never hand-edit the `.proto` or `.desc` to add one — the next sync would drop it.
+- **Blocking work** — `ureq`, heavy CPU — belongs in `tokio::task::spawn_blocking`; it shares a runtime with the read loop.
+- **let-chains**, never nested `if let`. Clippy's `collapsible_if` is denied in CI.
+- **No real PII in tests**, including vectors derived from production captures. Regenerate them from fictitious JIDs and numbers.
+- **Errors**: `thiserror` for typed errors, `anyhow` where several failure kinds meet. No `.unwrap()` outside tests.
 
-## 9. Debugging Tools
+## Adding a feature
 
-### evcxr - Rust REPL
+Find the wire format before designing anything — see `agent_docs/architecture.md`. IQ requests go through `client.execute(Spec::new(&jid)).await?`, and `IqSpec` constructors take `&Jid` so callers need not clone. Public surface is `pub use` in `src/features/*.rs`, re-exported from `src/features/mod.rs` and `src/lib.rs`.
 
-For interactive debugging and quick code exploration, use `evcxr`:
+Comments carry the *why* of a decision, at the single point where it is made. Repeating a rationale at call sites is how it goes stale.
 
-```bash
-# Install (use binstall for faster installation)
-cargo binstall evcxr_repl -y
+## Working guides
 
-# Run from project root
-evcxr
-```
+- `agent_docs/architecture.md`: layers, protocol types, ownership and durability.
+- [Testing](agent_docs/testing.md) covers local and CI checks, E2E and captures. For hot paths, [compare CPU, allocations, retained memory and linked size](agent_docs/testing.md#checking-hot-paths).
+- `agent_docs/support.md`: target, feature, runtime and storage qualification.
+- `agent_docs/codegen.md`: generated files, feature graphs and build policy.
+- `agent_docs/observability.md`: counters, reports, tracing and measurement scope.
+- `agent_docs/wa_web_reference.md`: verify behavior against the pinned source.
 
-**Use cases:**
+Consumer guides and migrations belong in https://github.com/oxidezap/whatsapp-rust-docs.
+Update their examples with breaking changes. Keep only permanent contributor
+instructions here; PR descriptions and Git history retain task evidence.
 
-- **Decode binary protocol data**: Inspect nibble-encoded values, hex strings, or protocol buffers
-- **Test encoding/decoding logic**: Quickly verify transformations without full compile cycles
-- **Explore data structures**: Inspect how structs serialize/deserialize
-- **Prototype algorithms**: Test Signal protocol operations or crypto functions
+## Fork notes (`homun-app/wa-rs`)
 
-### Using Project Crates in evcxr
+This repository tracks `oxidezap/whatsapp-rust` via standard Git merges (`git fetch oxidezap main && git merge oxidezap/main`), anchored on upstream `main` (`79fdb008`).
 
-You can import local crates using the `:dep` command with relative paths. Note that package names use hyphens, but Rust imports use underscores:
-
-```rust
-// Add dependencies (run from project root)
-:dep wa-rs-binary = { path = "wacore/binary" }
-:dep hex = "0.4"
-
-// Import modules
-use wa_rs_binary::jid::Jid;
-use wa_rs_binary::marshal::{marshal, unmarshal_ref};
-use wa_rs_binary::builder::NodeBuilder;
-```
-
-**Important**: evcxr processes each line independently. For multi-line code with local variables, wrap in a block:
-
-```rust
-{
-    let jid: Jid = "100000000000001.1:75@lid".parse().unwrap();
-    println!("User: {}, Device: {}, Is LID: {}", jid.user, jid.device, jid.is_lid());
-}
-```
-
-### Example: Decoding Binary Protocol Data
-
-```rust
-:dep wa-rs-binary = { path = "wacore/binary" }
-:dep hex = "0.4"
-use wa_rs_binary::marshal::unmarshal_ref;
-
-{
-    let data = hex::decode("f80f4c1a...").unwrap();
-    let node = unmarshal_ref(&data).unwrap();
-    println!("Tag: {}", node.tag);
-    for (k, v) in node.attrs.iter() { println!("  {}: {}", k, v); }
-}
-```
-
-### Example: Building and Marshaling Nodes
-
-```rust
-:dep wa-rs-binary = { path = "wacore/binary" }
-use wa_rs_binary::builder::NodeBuilder;
-use wa_rs_binary::marshal::marshal;
-
-{
-    let node = NodeBuilder::new("message")
-        .attr("type", "text")
-        .attr("to", "15551234567@s.whatsapp.net")
-        .build();
-    println!("{:?}", node);
-    let bytes = marshal(&node).unwrap();
-    println!("Marshaled: {:02x?}", bytes);
-}
-```
-
-### Example: Decoding Nibble-Encoded Data
-
-WhatsApp binary protocol uses nibble encoding for numeric strings. Each byte contains two digits (0-9), with 0xF as terminator for odd-length strings:
-
-```rust
-fn decode_nibbles(hex: &str) -> String {
-    let mut result = String::new();
-    for i in (0..hex.len()).step_by(2) {
-        let byte = u8::from_str_radix(&hex[i..i+2], 16).unwrap();
-        let high = byte >> 4;
-        let low = byte & 0x0f;
-        if high < 10 { result.push(('0' as u8 + high) as char); }
-        if low < 10 { result.push(('0' as u8 + low) as char); }
-        else if low == 0x0f { break; } // terminator
-    }
-    result
-}
-
-fn encode_nibbles(s: &str) -> String {
-    let mut result = String::new();
-    let bytes: Vec<u8> = s.bytes().map(|b| b - b'0').collect();
-    for chunk in bytes.chunks(2) {
-        let high = chunk[0];
-        let low = if chunk.len() > 1 { chunk[1] } else { 0x0f };
-        result.push_str(&format!("{:x}{:x}", high, low));
-    }
-    result
-}
-
-decode_nibbles("100000000000001f") // -> "100000000000001"
-encode_nibbles("100000000000001")  // -> "100000000000001f"
-```
+- **Keep upstream core crates unmodified.** Internal crates keep their upstream names (`whatsapp-rust`, `wacore`, `waproto`, …) and no custom patches live in `src/`, `wacore/`, `waproto/`, `storages/`, `transports/`, or `http_clients/`.
+- **Fork-owned code:**
+  - `bridge/` (`wa-rs-bridge`): local HTTP sidecar bridging WhatsApp Web sessions to the Homun engine channel gateway. Included in `[workspace] members` and `default-members` in root `Cargo.toml`.
+  - `examples/pairing_test.rs` and `examples/qr_to_file.rs`: interactive QR pairing smoke test and BMP/SVG QR renderer (dev-dependency `qrcode` in root `Cargo.toml`).
+- **Toolchain:** upstream's `rust-toolchain.toml` is omitted so local builds use the installed Rust toolchain satisfying `[workspace.package] rust-version = "1.95"`.

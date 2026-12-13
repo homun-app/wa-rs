@@ -1,8 +1,70 @@
 use crate::error::{BinaryError, Result};
-use crate::jid::JidRef;
-use crate::node::{AttrsRef, NodeContentRef, NodeRef, NodeVec, ValueRef};
+use crate::jid::{JidRef, jid_ref_to_compact};
+use crate::node::{AttrsRef, NodeContentRef, NodeRef, NodeStr, ValueRef};
 use crate::token;
+use compact_str::CompactString;
 use std::borrow::Cow;
+
+/// Each byte's two output characters, so unpacking is one load and one 2-byte
+/// store per input byte instead of two shifts, two lookups and two bounds
+/// checks. Packed values on the wire (a 13-digit phone number, a 20-character
+/// id) are shorter than the SIMD chunk above, so this is the path that runs.
+static HEX_PAIRS: [[u8; 2]; 256] = {
+    const HEX: [u8; 16] = *b"0123456789ABCDEF";
+    let mut table = [[0u8; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = [HEX[i >> 4], HEX[i & 0x0F]];
+        i += 1;
+    }
+    table
+};
+
+/// Nibble values 12, 13 and 14 encode nothing, so they are marked and the byte
+/// carrying one falls back to the scalar path, which reports which half was
+/// bad. `NIBBLE_INVALID` cannot collide with an output character.
+const NIBBLE_INVALID: u8 = 0xFF;
+static NIBBLE_PAIRS: [[u8; 2]; 256] = {
+    const fn glyph(nibble: usize) -> u8 {
+        match nibble {
+            0..=9 => b'0' + nibble as u8,
+            10 => b'-',
+            11 => b'.',
+            15 => 0,
+            _ => NIBBLE_INVALID,
+        }
+    }
+    let mut table = [[0u8; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = [glyph(i >> 4), glyph(i & 0x0F)];
+        i += 1;
+    }
+    table
+};
+
+/// Node-nesting cap rejecting deep-`LIST` frames that would overflow the stack via
+/// unbounded `read_node_ref` recursion (real WA trees are well under 20 levels).
+pub(crate) const MAX_NODE_DEPTH: usize = 128;
+
+/// A node's head as [`Decoder::read_node_open`] decodes it, its children left
+/// in the input.
+pub(crate) struct NodeOpen<'a> {
+    pub(crate) tag: NodeStr<'a>,
+    pub(crate) attrs: AttrsRef<'a>,
+    pub(crate) content: OpenContent<'a>,
+}
+
+/// What follows a node's attributes on the wire.
+#[derive(Debug, PartialEq)]
+pub enum OpenContent<'a> {
+    /// Nothing, or an empty list.
+    None,
+    /// A list of this many child nodes, each still to be decoded.
+    Children(usize),
+    /// A string or a byte payload: decoded whole, since it has no parts.
+    Scalar(NodeContentRef<'a>),
+}
 
 pub(crate) struct Decoder<'a> {
     data: &'a [u8],
@@ -36,9 +98,7 @@ impl<'a> Decoder<'a> {
         self.check_eos(1)?;
         let position = self.position;
         self.position += 1;
-        // SAFETY: `check_eos(1)` guarantees that `position` is a valid index.
-        let value = unsafe { *self.data.get_unchecked(position) };
-        Ok(value)
+        Ok(self.data[position])
     }
 
     #[inline(always)]
@@ -46,14 +106,10 @@ impl<'a> Decoder<'a> {
         self.check_eos(2)?;
         let position = self.position;
         self.position += 2;
-        // SAFETY: `check_eos(2)` guarantees both indexes are in bounds.
-        let value = unsafe {
-            u16::from_be_bytes([
-                *self.data.get_unchecked(position),
-                *self.data.get_unchecked(position + 1),
-            ])
-        };
-        Ok(value)
+        Ok(u16::from_be_bytes([
+            self.data[position],
+            self.data[position + 1],
+        ]))
     }
 
     #[inline(always)]
@@ -61,14 +117,11 @@ impl<'a> Decoder<'a> {
         self.check_eos(3)?;
         let position = self.position;
         self.position += 3;
-        // SAFETY: `check_eos(3)` guarantees all indexes are in bounds.
-        let bytes = unsafe {
-            [
-                *self.data.get_unchecked(position),
-                *self.data.get_unchecked(position + 1),
-                *self.data.get_unchecked(position + 2),
-            ]
-        };
+        let bytes = [
+            self.data[position],
+            self.data[position + 1],
+            self.data[position + 2],
+        ];
         Ok(((bytes[0] as u32 & 0x0F) << 16) | ((bytes[1] as u32) << 8) | (bytes[2] as u32))
     }
 
@@ -77,16 +130,12 @@ impl<'a> Decoder<'a> {
         self.check_eos(4)?;
         let position = self.position;
         self.position += 4;
-        // SAFETY: `check_eos(4)` guarantees all indexes are in bounds.
-        let value = unsafe {
-            u32::from_be_bytes([
-                *self.data.get_unchecked(position),
-                *self.data.get_unchecked(position + 1),
-                *self.data.get_unchecked(position + 2),
-                *self.data.get_unchecked(position + 3),
-            ])
-        };
-        Ok(value)
+        Ok(u32::from_be_bytes([
+            self.data[position],
+            self.data[position + 1],
+            self.data[position + 2],
+            self.data[position + 3],
+        ]))
     }
 
     #[inline(always)]
@@ -95,17 +144,22 @@ impl<'a> Decoder<'a> {
         let start = self.position;
         let end = start + len;
         self.position = end;
-        // SAFETY: `check_eos(len)` guarantees `[start..end]` is in bounds.
-        let slice = unsafe { self.data.get_unchecked(start..end) };
-        Ok(slice)
+        Ok(&self.data[start..end])
     }
 
     #[inline(always)]
-    fn read_string(&mut self, len: usize) -> Result<Cow<'a, str>> {
+    fn read_string(&mut self, len: usize) -> Result<NodeStr<'a>> {
         let bytes = self.read_bytes(len)?;
-        match std::str::from_utf8(bytes) {
-            Ok(s) => Ok(Cow::Borrowed(s)),
-            Err(e) => Err(BinaryError::InvalidUtf8(e)),
+        // smoothutf8 has a faster fast-path for the short strings dominating the
+        // wire (tags, attribute values, JID parts). It only answers valid/invalid,
+        // so the cold rejection path reuses std to recover the precise Utf8Error.
+        if let Some(s) = smoothutf8::from_utf8(bytes) {
+            Ok(NodeStr::Borrowed(s))
+        } else {
+            match std::str::from_utf8(bytes) {
+                Ok(s) => Ok(NodeStr::Borrowed(s)),
+                Err(e) => Err(BinaryError::InvalidUtf8(e)),
+            }
         }
     }
 
@@ -120,9 +174,14 @@ impl<'a> Decoder<'a> {
     }
 
     fn read_jid_pair(&mut self) -> Result<JidRef<'a>> {
-        let user_val = self.read_value_as_string()?;
-        let server = self.read_value_as_string()?.unwrap_or(Cow::Borrowed(""));
-        let user = user_val.unwrap_or(Cow::Borrowed(""));
+        let user = self.read_value_as_string()?.unwrap_or_default();
+        let server_str = self.read_value_as_string()?.unwrap_or_default();
+        let server = crate::jid::Server::try_from(server_str.as_ref()).map_err(|_| {
+            BinaryError::AttrParse(format!(
+                "JID_PAIR unknown server ({} bytes)",
+                server_str.len()
+            ))
+        })?;
         Ok(JidRef {
             user,
             server,
@@ -135,38 +194,53 @@ impl<'a> Decoder<'a> {
     fn read_ad_jid(&mut self) -> Result<JidRef<'a>> {
         let agent = self.read_u8()?;
         let device = self.read_u8()? as u16;
-        let user = self
-            .read_value_as_string()?
-            .ok_or(BinaryError::InvalidNode)?;
+        let Some(user) = self.read_value_as_string()? else {
+            return Err(BinaryError::InvalidNode);
+        };
 
+        // Domain type mapping must mirror WA Web decodeJidU.
+        // WA Web: 0=WHATSAPP, 1=LID, even+bit7=HOSTED, 129=HOSTED_LID, else throw.
         let server = match agent {
-            0 => Cow::Borrowed(crate::jid::DEFAULT_USER_SERVER),
-            1 => Cow::Borrowed(crate::jid::HIDDEN_USER_SERVER),
-            _ => Cow::Borrowed(crate::jid::HOSTED_SERVER),
+            0 => crate::jid::Server::Pn,
+            1 => crate::jid::Server::Lid,
+            128 => crate::jid::Server::Hosted,
+            129 => crate::jid::Server::HostedLid,
+            n if (n & 128) != 0 && (n & 1) == 0 => crate::jid::Server::Hosted,
+            _ => {
+                return Err(BinaryError::AttrParse(format!(
+                    "read_ad_jid - Invalid domain type encoding {agent}"
+                )));
+            }
         };
 
         Ok(JidRef {
             user,
             server,
-            agent,
+            // The domain byte is not an agent — it is `server` in wire form, and
+            // `write_jid_*` re-derives it from `server` on the way out. Keeping a
+            // second copy here put a field in the derived `PartialEq`/`Hash` that
+            // only wire-decoded JIDs ever carry, so the same JID compared unequal
+            // depending on whether it came off the wire or out of the store (which
+            // holds JIDs as text, where `Display` suppresses the agent anyway).
+            agent: 0,
             device,
             integrator: 0,
         })
     }
 
     fn read_interop_jid(&mut self) -> Result<JidRef<'a>> {
-        let user = self
-            .read_value_as_string()?
-            .ok_or(BinaryError::InvalidNode)?;
+        let Some(user) = self.read_value_as_string()? else {
+            return Err(BinaryError::InvalidNode);
+        };
         let device = self.read_u16_be()?;
         let integrator = self.read_u16_be()?;
-        let server = self.read_value_as_string()?.unwrap_or(Cow::Borrowed(""));
-        if server != crate::jid::INTEROP_SERVER {
+        let server_str = self.read_value_as_string()?.unwrap_or_default();
+        if server_str.as_ref() != crate::jid::INTEROP_SERVER {
             return Err(BinaryError::InvalidNode);
         }
         Ok(JidRef {
             user,
-            server,
+            server: crate::jid::Server::Interop,
             device,
             integrator,
             agent: 0,
@@ -174,30 +248,30 @@ impl<'a> Decoder<'a> {
     }
 
     fn read_fb_jid(&mut self) -> Result<JidRef<'a>> {
-        let user = self
-            .read_value_as_string()?
-            .ok_or(BinaryError::InvalidNode)?;
+        let Some(user) = self.read_value_as_string()? else {
+            return Err(BinaryError::InvalidNode);
+        };
         let device = self.read_u16_be()?;
-        let server = self.read_value_as_string()?.unwrap_or(Cow::Borrowed(""));
-        if server != crate::jid::MESSENGER_SERVER {
+        let server_str = self.read_value_as_string()?.unwrap_or_default();
+        if server_str.as_ref() != crate::jid::MESSENGER_SERVER {
             return Err(BinaryError::InvalidNode);
         }
         Ok(JidRef {
             user,
-            server,
+            server: crate::jid::Server::Messenger,
             device,
             agent: 0,
             integrator: 0,
         })
     }
 
-    fn read_value_as_string(&mut self) -> Result<Option<Cow<'a, str>>> {
+    fn read_value_as_string(&mut self) -> Result<Option<NodeStr<'a>>> {
         let tag = self.read_u8()?;
         self.read_value_as_string_from_tag(tag)
     }
 
     #[inline(always)]
-    fn read_value_as_string_from_tag(&mut self, tag: u8) -> Result<Option<Cow<'a, str>>> {
+    fn read_value_as_string_from_tag(&mut self, tag: u8) -> Result<Option<NodeStr<'a>>> {
         match tag {
             token::LIST_EMPTY => Ok(None),
             token::BINARY_8 => {
@@ -214,27 +288,33 @@ impl<'a> Decoder<'a> {
             }
             token::JID_PAIR => self
                 .read_jid_pair()
-                .map(|j| Some(Cow::Owned(j.to_string()))),
-            token::AD_JID => self.read_ad_jid().map(|j| Some(Cow::Owned(j.to_string()))),
+                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
+            token::AD_JID => self
+                .read_ad_jid()
+                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
             token::INTEROP_JID => self
                 .read_interop_jid()
-                .map(|j| Some(Cow::Owned(j.to_string()))),
-            token::FB_JID => self.read_fb_jid().map(|j| Some(Cow::Owned(j.to_string()))),
-            token::NIBBLE_8 | token::HEX_8 => self.read_packed(tag).map(|s| Some(Cow::Owned(s))),
+                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
+            token::FB_JID => self
+                .read_fb_jid()
+                .map(|j| Some(NodeStr::Owned(jid_ref_to_compact(&j)))),
+            token::NIBBLE_8 | token::HEX_8 => {
+                self.read_packed(tag).map(|s| Some(NodeStr::Owned(s)))
+            }
             tag @ token::DICTIONARY_0..=token::DICTIONARY_3 => {
                 let index = self.read_u8()?;
-                token::get_double_token(tag - token::DICTIONARY_0, index)
-                    .map(|s| Some(Cow::Borrowed(s)))
-                    .ok_or(BinaryError::InvalidToken(tag))
+                match token::get_double_token(tag - token::DICTIONARY_0, index) {
+                    Some(s) => Ok(Some(NodeStr::Borrowed(s))),
+                    None => Err(BinaryError::InvalidToken(tag)),
+                }
             }
-            _ => token::get_single_token(tag)
-                .map(|s| Some(Cow::Borrowed(s)))
-                .ok_or(BinaryError::InvalidToken(tag)),
+            _ => match token::get_single_token(tag) {
+                Some(s) => Ok(Some(NodeStr::Borrowed(s))),
+                None => Err(BinaryError::InvalidToken(tag)),
+            },
         }
     }
 
-    /// Read a value that can be either a string or a JID.
-    /// This avoids string allocation for JID tokens by returning the JidRef directly.
     fn read_value(&mut self) -> Result<Option<ValueRef<'a>>> {
         let tag = self.read_u8()?;
         match tag {
@@ -251,74 +331,120 @@ impl<'a> Decoder<'a> {
                 let size = self.read_u32_be()? as usize;
                 self.read_string(size).map(|s| Some(ValueRef::String(s)))
             }
-            // JID tokens - return JidRef directly without string allocation
             token::JID_PAIR => self.read_jid_pair().map(|j| Some(ValueRef::Jid(j))),
             token::AD_JID => self.read_ad_jid().map(|j| Some(ValueRef::Jid(j))),
             token::INTEROP_JID => self.read_interop_jid().map(|j| Some(ValueRef::Jid(j))),
             token::FB_JID => self.read_fb_jid().map(|j| Some(ValueRef::Jid(j))),
             token::NIBBLE_8 | token::HEX_8 => self
                 .read_packed(tag)
-                .map(|s| Some(ValueRef::String(Cow::Owned(s)))),
+                .map(|s| Some(ValueRef::String(NodeStr::Owned(s)))),
             tag @ token::DICTIONARY_0..=token::DICTIONARY_3 => {
                 let index = self.read_u8()?;
-                token::get_double_token(tag - token::DICTIONARY_0, index)
-                    .map(|s| Some(ValueRef::String(Cow::Borrowed(s))))
-                    .ok_or(BinaryError::InvalidToken(tag))
+                match token::get_double_token(tag - token::DICTIONARY_0, index) {
+                    Some(s) => Ok(Some(ValueRef::String(NodeStr::Borrowed(s)))),
+                    None => Err(BinaryError::InvalidToken(tag)),
+                }
             }
-            _ => token::get_single_token(tag)
-                .map(|s| Some(ValueRef::String(Cow::Borrowed(s))))
-                .ok_or(BinaryError::InvalidToken(tag)),
+            _ => match token::get_single_token(tag) {
+                Some(s) => Ok(Some(ValueRef::String(NodeStr::Borrowed(s)))),
+                None => Err(BinaryError::InvalidToken(tag)),
+            },
         }
     }
 
-    fn read_packed(&mut self, tag: u8) -> Result<String> {
+    /// Decode packed nibble/hex into a stack buffer, then create CompactString.
+    /// Max unpacked length is 254 bytes (127 packed × 2), so the stack buffer
+    /// is always sufficient. Short values (≤24 bytes) are stored inline.
+    fn read_packed(&mut self, tag: u8) -> Result<CompactString> {
         let packed_len_byte = self.read_u8()?;
         let is_half_byte = (packed_len_byte & 0x80) != 0;
         let len = (packed_len_byte & 0x7F) as usize;
 
         if len == 0 {
-            return Ok(String::new());
+            return Ok(CompactString::default());
         }
 
-        let raw_len = if is_half_byte { (len * 2) - 1 } else { len * 2 };
         let packed_data = self.read_bytes(len)?;
-        let mut unpacked_bytes = Vec::with_capacity(raw_len);
+        // Phone numbers and message IDs usually fit in 24 decoded bytes.
+        if len <= 12 {
+            Self::decode_packed::<24>(tag, packed_data, is_half_byte)
+        } else {
+            Self::decode_packed::<254>(tag, packed_data, is_half_byte)
+        }
+    }
+
+    #[inline(always)]
+    fn decode_packed<const N: usize>(
+        tag: u8,
+        packed_data: &[u8],
+        is_half_byte: bool,
+    ) -> Result<CompactString> {
+        let mut buf = [0u8; N];
+        let mut pos = 0;
 
         match tag {
-            token::HEX_8 => Self::decode_packed_hex(packed_data, &mut unpacked_bytes),
-            token::NIBBLE_8 => Self::decode_packed_nibble(packed_data, &mut unpacked_bytes)?,
+            token::HEX_8 => Self::decode_packed_hex(packed_data, &mut buf, &mut pos),
+            token::NIBBLE_8 => Self::decode_packed_nibble(packed_data, &mut buf, &mut pos)?,
             _ => return Err(BinaryError::InvalidToken(tag)),
         }
 
-        if is_half_byte {
-            unpacked_bytes.pop();
+        if is_half_byte && pos > 0 {
+            pos -= 1;
         }
 
-        // SAFETY: unpacked bytes are built exclusively from protocol lookup tables:
-        // - HEX_8 produces ASCII '0'..'9' and 'A'..'F'
-        // - NIBBLE_8 produces ASCII '0'..'9', '-', '.', or '\0' padding
-        // All generated bytes are valid UTF-8 scalar values.
-        Ok(unsafe { String::from_utf8_unchecked(unpacked_bytes) })
+        // Unlike `read_string`, which validates bytes that came off the wire,
+        // this validates bytes the tables above just wrote, so it can never
+        // fail. Keeping a check at all is cheap insurance against a future
+        // table edit; smoothutf8 is the same validator the wire path uses.
+        let s = smoothutf8::from_utf8(&buf[..pos]).expect("packed decode produced non-ASCII");
+        Ok(CompactString::from(s))
     }
 
+    // Deliberately scalar. A vectorised version of this loop lived here until
+    // it was measured against the table: `HEX_PAIRS[byte]` is one 2-byte load
+    // per input byte, and a shuffle/interleave/store sequence does not beat
+    // that. Under callgrind the SIMD path cost 4.5% more instructions on a
+    // 20-character id and 9.7% more on a 32-character one, and enabling real
+    // `pshufb` (`-Ctarget-cpu=x86-64-v2`) only narrowed the loss to 7.0%.
+    // Packed payloads are ids and phone numbers, so the loop also needed a
+    // 31-character string before it engaged at all.
     #[inline]
-    fn decode_packed_hex(packed_data: &[u8], unpacked_bytes: &mut Vec<u8>) {
-        for &byte in packed_data {
-            let high = (byte & 0xF0) >> 4;
-            let low = byte & 0x0F;
-            unpacked_bytes.push(Self::unpack_hex(high));
-            unpacked_bytes.push(Self::unpack_hex(low));
+    fn decode_packed_hex(packed_data: &[u8], out: &mut [u8], pos: &mut usize) {
+        let written = packed_data.len() * 2;
+        for (slot, &byte) in out[*pos..*pos + written]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(packed_data)
+        {
+            slot.copy_from_slice(&HEX_PAIRS[byte as usize]);
         }
+        *pos += written;
     }
 
+    // Scalar for the same reason as `decode_packed_hex`, and more so: the
+    // vector version had to validate every lane against the two legal
+    // out-of-range nibbles before it could shuffle, then fall back to this
+    // loop anyway whenever a lane failed.
     #[inline]
-    fn decode_packed_nibble(packed_data: &[u8], unpacked_bytes: &mut Vec<u8>) -> Result<()> {
-        for &byte in packed_data {
-            let high = (byte & 0xF0) >> 4;
-            let low = byte & 0x0F;
-            unpacked_bytes.push(Self::unpack_nibble(high)?);
-            unpacked_bytes.push(Self::unpack_nibble(low)?);
+    fn decode_packed_nibble(packed_data: &[u8], out: &mut [u8], pos: &mut usize) -> Result<()> {
+        let written = packed_data.len() * 2;
+        for (slot, &byte) in out[*pos..*pos + written]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(packed_data)
+        {
+            let pair = NIBBLE_PAIRS[byte as usize];
+            // Valid glyphs are ASCII. An invalid nibble sets the high bit.
+            if (pair[0] | pair[1]) & 0x80 != 0 {
+                // Report the bad half in the order the byte carries it.
+                Self::unpack_nibble((byte & 0xF0) >> 4)?;
+                Self::unpack_nibble(byte & 0x0F)?;
+            }
+            slot.copy_from_slice(&pair);
         }
+        *pos += written;
 
         Ok(())
     }
@@ -334,47 +460,40 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    #[inline(always)]
-    fn unpack_hex(value: u8) -> u8 {
-        match value {
-            0..=9 => b'0' + value,
-            10..=15 => b'A' + value - 10,
-            _ => unreachable!("hex nibble validated by 4-bit mask"),
-        }
-    }
-
     fn read_attributes(&mut self, size: usize) -> Result<AttrsRef<'a>> {
-        let mut attrs = AttrsRef::with_capacity(size);
-        for _ in 0..size {
-            let key = self
-                .read_value_as_string()?
-                .ok_or(BinaryError::NonStringKey)?;
-            // Use read_value to get ValueRef - avoids string allocation for JIDs
-            let value = self
-                .read_value()?
-                .unwrap_or(ValueRef::String(Cow::Borrowed("")));
-            attrs.push((key, value));
+        if size == 0 {
+            return Ok(AttrsRef::Empty);
         }
-        Ok(attrs)
-    }
-
-    fn read_content(&mut self) -> Result<Option<NodeContentRef<'a>>> {
-        let tag = self.read_u8()?;
-        self.read_content_from_tag(tag)
+        let mut v = Vec::with_capacity(size);
+        for _ in 0..size {
+            let Some(key) = self.read_value_as_string()? else {
+                return Err(BinaryError::NonStringKey);
+            };
+            let value = match self.read_value()? {
+                Some(v) => v,
+                None => ValueRef::String(NodeStr::Borrowed("")),
+            };
+            v.push((key, value));
+        }
+        Ok(AttrsRef::from_vec(v))
     }
 
     #[inline(always)]
-    fn read_content_from_tag(&mut self, tag: u8) -> Result<Option<NodeContentRef<'a>>> {
+    fn read_content_from_tag(
+        &mut self,
+        tag: u8,
+        depth: usize,
+    ) -> Result<Option<NodeContentRef<'a>>> {
         match tag {
             token::LIST_EMPTY => Ok(None),
 
             token::LIST_8 | token::LIST_16 => {
                 let size = self.read_list_size(tag)?;
-                let mut nodes = NodeVec::with_capacity(size);
+                let mut nodes = Vec::with_capacity(size);
                 for _ in 0..size {
-                    nodes.push(self.read_node_ref()?);
+                    nodes.push(self.read_node_ref_at(depth + 1)?);
                 }
-                Ok(Some(NodeContentRef::Nodes(Box::new(nodes))))
+                Ok(Some(NodeContentRef::Nodes(nodes.into_boxed_slice())))
             }
 
             token::BINARY_8 => {
@@ -405,29 +524,217 @@ impl<'a> Decoder<'a> {
     }
 
     pub(crate) fn read_node_ref(&mut self) -> Result<NodeRef<'a>> {
+        self.read_node_ref_at(0)
+    }
+
+    /// Bytes consumed so far: what a caller feeding this decoder from a larger
+    /// buffer has to drop once it is done with what was decoded.
+    #[inline]
+    pub(crate) fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Decode a node's head only: tag, attributes and what its content is,
+    /// leaving any child nodes unread for the caller to decode one at a time.
+    /// The counterpart of [`Self::read_node_ref_at`] for a node too large to
+    /// hold as a tree; it reads exactly the bytes that precede the first child.
+    pub(crate) fn read_node_open(&mut self) -> Result<NodeOpen<'a>> {
         let tag = self.read_u8()?;
         let list_size = self.read_list_size(tag)?;
         if list_size == 0 {
             return Err(BinaryError::InvalidNode);
         }
 
-        let tag = self
-            .read_value_as_string()?
-            .ok_or(BinaryError::InvalidNode)?;
+        let Some(tag) = self.read_value_as_string()? else {
+            return Err(BinaryError::InvalidNode);
+        };
 
         let attr_count = (list_size - 1) / 2;
         let has_content = list_size.is_multiple_of(2);
 
         let attrs = self.read_attributes(attr_count)?;
         let content = if has_content {
-            self.read_content()?.map(Box::new)
+            let content_tag = self.read_u8()?;
+            match content_tag {
+                token::LIST_EMPTY => OpenContent::None,
+                token::LIST_8 | token::LIST_16 => {
+                    OpenContent::Children(self.read_list_size(content_tag)?)
+                }
+                // Depth 0 is fine: a scalar never recurses.
+                _ => match self.read_content_from_tag(content_tag, 0)? {
+                    Some(scalar) => OpenContent::Scalar(scalar),
+                    None => OpenContent::None,
+                },
+            }
         } else {
-            None
+            OpenContent::None
+        };
+
+        Ok(NodeOpen {
+            tag,
+            attrs,
+            content,
+        })
+    }
+
+    /// Walk past one value token without building anything: the measuring
+    /// pass of a streaming decode, which has to learn how many bytes a node
+    /// takes before it can decode it from a buffer it may still have to grow.
+    ///
+    /// Mirrors [`Self::read_value`] token for token, validation included: a
+    /// string that is not UTF-8 or a packed nibble outside its alphabet is an
+    /// error here as it is there, so a node the stream skips unread is held
+    /// to what the tree decoder would have rejected. The JID forms reuse the
+    /// readers because their layout is validation, not just length.
+    fn skip_value(&mut self) -> Result<()> {
+        let tag = self.read_u8()?;
+        self.skip_value_from_tag(tag)
+    }
+
+    fn skip_value_from_tag(&mut self, tag: u8) -> Result<()> {
+        match tag {
+            token::LIST_EMPTY => Ok(()),
+            token::BINARY_8 => {
+                let size = self.read_u8()? as usize;
+                self.read_string(size).map(drop)
+            }
+            token::BINARY_20 => {
+                let size = self.read_u20_be()? as usize;
+                self.read_string(size).map(drop)
+            }
+            token::BINARY_32 => {
+                let size = self.read_u32_be()? as usize;
+                self.read_string(size).map(drop)
+            }
+            token::JID_PAIR => self.read_jid_pair().map(drop),
+            token::AD_JID => self.read_ad_jid().map(drop),
+            token::INTEROP_JID => self.read_interop_jid().map(drop),
+            token::FB_JID => self.read_fb_jid().map(drop),
+            token::NIBBLE_8 | token::HEX_8 => {
+                let len = (self.read_u8()? & 0x7F) as usize;
+                let packed = self.read_bytes(len)?;
+                // Every byte is a valid hex pair; only nibbles have holes.
+                if tag == token::NIBBLE_8
+                    && let Some(&byte) = packed.iter().find(|&&byte| {
+                        let pair = NIBBLE_PAIRS[byte as usize];
+                        pair[0] == NIBBLE_INVALID || pair[1] == NIBBLE_INVALID
+                    })
+                {
+                    Self::unpack_nibble((byte & 0xF0) >> 4)?;
+                    Self::unpack_nibble(byte & 0x0F)?;
+                }
+                Ok(())
+            }
+            tag @ token::DICTIONARY_0..=token::DICTIONARY_3 => {
+                let index = self.read_u8()?;
+                token::get_double_token(tag - token::DICTIONARY_0, index)
+                    .map(drop)
+                    .ok_or(BinaryError::InvalidToken(tag))
+            }
+            _ => token::get_single_token(tag)
+                .map(drop)
+                .ok_or(BinaryError::InvalidToken(tag)),
+        }
+    }
+
+    /// Walk past a node's scalar content, whose tag has been read. Binary
+    /// content is opaque to [`Self::read_content_from_tag`] too, so only its
+    /// length is checked; anything else is a string value and validated as one.
+    fn skip_scalar_content(&mut self, tag: u8) -> Result<()> {
+        match tag {
+            token::BINARY_8 => {
+                let len = self.read_u8()? as usize;
+                self.read_bytes(len).map(drop)
+            }
+            token::BINARY_20 => {
+                let len = self.read_u20_be()? as usize;
+                self.read_bytes(len).map(drop)
+            }
+            token::BINARY_32 => {
+                let len = self.read_u32_be()? as usize;
+                self.read_bytes(len).map(drop)
+            }
+            _ => self.skip_value_from_tag(tag),
+        }
+    }
+
+    /// Walk past a node's head (through the child count, when it has one) and
+    /// report how many children were announced. The measuring twin of
+    /// [`Self::read_node_open`].
+    pub(crate) fn skip_node_open(&mut self) -> Result<usize> {
+        let tag = self.read_u8()?;
+        let list_size = self.read_list_size(tag)?;
+        if list_size == 0 {
+            return Err(BinaryError::InvalidNode);
+        }
+        // The same two shapes `read_node_open` refuses: a node with no tag,
+        // and an attribute whose key is not a string.
+        let tag_token = self.read_u8()?;
+        if tag_token == token::LIST_EMPTY {
+            return Err(BinaryError::InvalidNode);
+        }
+        self.skip_value_from_tag(tag_token)?;
+        let attr_count = (list_size - 1) / 2;
+        for _ in 0..attr_count {
+            let key_token = self.read_u8()?;
+            if key_token == token::LIST_EMPTY {
+                return Err(BinaryError::NonStringKey);
+            }
+            self.skip_value_from_tag(key_token)?;
+            self.skip_value()?;
+        }
+        if !list_size.is_multiple_of(2) {
+            return Ok(0);
+        }
+        let content_tag = self.read_u8()?;
+        match content_tag {
+            token::LIST_EMPTY => Ok(0),
+            token::LIST_8 | token::LIST_16 => self.read_list_size(content_tag),
+            _ => {
+                self.skip_scalar_content(content_tag)?;
+                Ok(0)
+            }
+        }
+    }
+
+    /// Walk past a whole node, subtree included. The measuring twin of
+    /// [`Self::read_node_ref_at`], with the same depth cap.
+    pub(crate) fn skip_node_at(&mut self, depth: usize) -> Result<()> {
+        if depth >= MAX_NODE_DEPTH {
+            return Err(BinaryError::MaxDepthExceeded);
+        }
+        let children = self.skip_node_open()?;
+        for _ in 0..children {
+            self.skip_node_at(depth + 1)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_node_ref_at(&mut self, depth: usize) -> Result<NodeRef<'a>> {
+        // Reject before recursing, so a hostile deep-LIST frame errors instead of
+        // aborting the process on a stack overflow.
+        if depth >= MAX_NODE_DEPTH {
+            return Err(BinaryError::MaxDepthExceeded);
+        }
+        // One head reader for both decoders: the tree is the head plus its
+        // children read whole, which is also what keeps the two in agreement
+        // on what a malformed head is.
+        let head = self.read_node_open()?;
+        let content = match head.content {
+            OpenContent::None => None,
+            OpenContent::Scalar(scalar) => Some(scalar),
+            OpenContent::Children(count) => {
+                let mut nodes = Vec::with_capacity(count);
+                for _ in 0..count {
+                    nodes.push(self.read_node_ref_at(depth + 1)?);
+                }
+                Some(NodeContentRef::Nodes(nodes.into_boxed_slice()))
+            }
         };
 
         Ok(NodeRef {
-            tag,
-            attrs,
+            tag: head.tag,
+            attrs: head.attrs,
             content,
         })
     }
@@ -438,14 +745,14 @@ mod tests {
     use super::*;
     use crate::node::{Attrs, Node};
 
-    type TestResult = crate::error::Result<()>;
+    type TestResult = Result<()>;
 
     #[test]
     fn test_decode_node() -> TestResult {
         let node = Node::new(
             "message",
             Attrs::new(),
-            Some(crate::node::NodeContent::String("receipt".to_string())),
+            Some(crate::node::NodeContent::String("receipt".into())),
         );
 
         let mut buffer = Vec::new();
@@ -460,8 +767,8 @@ mod tests {
         assert_eq!(decoded.tag, "message");
         assert!(decoded.attrs.is_empty());
         match &decoded.content {
-            Some(content) => match &**content {
-                crate::node::NodeContentRef::String(s) => assert_eq!(s, "receipt"),
+            Some(content) => match content {
+                NodeContentRef::String(s) => assert_eq!(s, "receipt"),
                 _ => panic!("Expected string content"),
             },
             None => panic!("Expected content"),
@@ -475,7 +782,7 @@ mod tests {
         let node = Node::new(
             "test",
             Attrs::new(),
-            Some(crate::node::NodeContent::String(test_str.to_string())),
+            Some(crate::node::NodeContent::String(test_str.into())),
         );
 
         let mut buffer = Vec::new();
@@ -490,8 +797,8 @@ mod tests {
         assert_eq!(decoded.tag, "test");
         assert!(decoded.attrs.is_empty());
         match &decoded.content {
-            Some(content) => match &**content {
-                crate::node::NodeContentRef::String(s) => assert_eq!(s, test_str),
+            Some(content) => match content {
+                NodeContentRef::String(s) => assert_eq!(s, test_str),
                 _ => panic!("Expected string content"),
             },
             None => panic!("Expected content"),
@@ -591,6 +898,48 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Attribute storage capacity must not change how a broken attribute list
+    /// is rejected: a truncated pair, a non-string key and a declared count the
+    /// frame cannot back all fail the same way they did before.
+    #[test]
+    fn malformed_attribute_lists_keep_their_errors() {
+        // <message> claiming one attribute, cut off after the key.
+        let truncated = [
+            token::LIST_8,
+            3,
+            token::DICTIONARY_0,
+            0,
+            token::BINARY_8,
+            2,
+            b'i',
+            b'd',
+        ];
+        assert!(matches!(
+            Decoder::new(&truncated).read_node_ref(),
+            Err(BinaryError::UnexpectedEof)
+        ));
+
+        // An empty list where a string key is required.
+        let non_string_key = [token::LIST_8, 3, token::DICTIONARY_0, 0, token::LIST_EMPTY];
+        assert!(matches!(
+            Decoder::new(&non_string_key).read_node_ref(),
+            Err(BinaryError::NonStringKey)
+        ));
+
+        // Declares 4 attributes, carries none.
+        let overlong_count = [token::LIST_8, 9, token::DICTIONARY_0, 0];
+        assert!(matches!(
+            Decoder::new(&overlong_count).read_node_ref(),
+            Err(BinaryError::UnexpectedEof)
+        ));
+
+        // A list size of zero has no room even for the tag.
+        assert!(matches!(
+            Decoder::new(&[token::LIST_EMPTY]).read_node_ref(),
+            Err(BinaryError::InvalidNode)
+        ));
+    }
+
     /// Test invalid token value
     #[test]
     fn test_invalid_token() {
@@ -600,6 +949,23 @@ mod tests {
         let mut decoder = Decoder::new(&data);
         let result = decoder.read_value_as_string();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_ad_jid_rejects_invalid_domain_type() {
+        let data = vec![token::AD_JID, 2, 1, token::BINARY_8, 3, b'1', b'2', b'3'];
+        let mut decoder = Decoder::new(&data);
+        let result = decoder.read_value_as_string();
+
+        match result {
+            Err(BinaryError::AttrParse(msg)) => {
+                assert!(
+                    msg.contains("Invalid domain type encoding 2"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected AttrParse for invalid AD_JID domain type, got {other:?}"),
+        }
     }
 
     /// Test read_bytes with exact length
@@ -681,6 +1047,33 @@ mod tests {
 
     /// Test nibble packed string with odd length
     #[test]
+    fn packed_scratch_handles_short_long_and_odd_values() {
+        for length in [11, 12, 13, 127] {
+            for odd in [false, true] {
+                let mut wire = vec![0x23; length + 1];
+                wire[0] = length as u8 | if odd { 0x80 } else { 0 };
+                let expected = "23".repeat(length);
+                let expected = &expected[..expected.len() - usize::from(odd)];
+                for tag in [token::HEX_8, token::NIBBLE_8] {
+                    let mut decoder = Decoder::new(&wire);
+                    assert_eq!(decoder.read_packed(tag).unwrap(), expected);
+                    assert!(decoder.is_finished());
+                }
+                wire[1] = 0xcd;
+                assert!(matches!(
+                    Decoder::new(&wire).read_packed(token::NIBBLE_8),
+                    Err(BinaryError::InvalidToken(12))
+                ));
+                wire[1] = 0x3e;
+                assert!(matches!(
+                    Decoder::new(&wire).read_packed(token::NIBBLE_8),
+                    Err(BinaryError::InvalidToken(14))
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn test_nibble_packed_odd_length() {
         // Encode "123" as nibble packed (odd length = 3)
         // 1=1, 2=2, 3=3, pad=15
@@ -745,7 +1138,7 @@ mod tests {
         for i in 0..50 {
             let tag = format!("level{}", i);
             current = Node::new(
-                &tag,
+                tag,
                 Attrs::new(),
                 Some(crate::node::NodeContent::Nodes(vec![current])),
             );
@@ -763,5 +1156,53 @@ mod tests {
         // Verify top level tag
         assert_eq!(decoded.tag, "level49");
         Ok(())
+    }
+
+    fn encode_nested(levels: usize) -> Vec<u8> {
+        let mut current = Node::new("leaf", Attrs::new(), None);
+        for i in 0..levels {
+            current = Node::new(
+                format!("l{i}"),
+                Attrs::new(),
+                Some(crate::node::NodeContent::Nodes(vec![current])),
+            );
+        }
+        let mut buffer = Vec::new();
+        {
+            let mut encoder =
+                crate::encoder::Encoder::new(std::io::Cursor::new(&mut buffer)).unwrap();
+            encoder.write_node(&current).unwrap();
+        }
+        buffer
+    }
+
+    fn is_max_depth_err(buffer: &[u8]) -> bool {
+        matches!(
+            Decoder::new(&buffer[1..]).read_node_ref(),
+            Err(BinaryError::MaxDepthExceeded)
+        )
+    }
+
+    /// The deepest accepted nesting (a leaf at depth `MAX_NODE_DEPTH - 1`) decodes.
+    /// Pins the exact accept side of the cap so a `>`/`>=` flip is caught.
+    #[test]
+    fn deeply_nested_at_cap_decodes() -> TestResult {
+        let buffer = encode_nested(MAX_NODE_DEPTH - 1);
+        let decoded = Decoder::new(&buffer[1..]).read_node_ref()?;
+        assert_eq!(decoded.tag, format!("l{}", MAX_NODE_DEPTH - 2).as_str());
+        Ok(())
+    }
+
+    /// Exactly one level past the accepted range is rejected (pins the reject side).
+    #[test]
+    fn deeply_nested_one_past_cap_is_rejected() {
+        assert!(is_max_depth_err(&encode_nested(MAX_NODE_DEPTH)));
+    }
+
+    /// A frame nested far past the cap must return `MaxDepthExceeded`, not overflow
+    /// the native stack — this test completing at all is the assertion against abort.
+    #[test]
+    fn deeply_nested_far_past_cap_is_rejected() {
+        assert!(is_max_depth_err(&encode_nested(MAX_NODE_DEPTH * 3)));
     }
 }

@@ -4,12 +4,15 @@
 //! 1. Patches have external_mutations that need to be downloaded
 //! 2. REMOVE mutations reference entries we don't have locally (hasMissingRemove)
 
-use prost::Message;
-use wa_rs_core::appstate::WAPATCH_INTEGRITY;
-use wa_rs_core::appstate::hash::{HashState, generate_content_mac};
-use wa_rs_core::appstate::keys::expand_app_state_keys;
-use wa_rs_core::appstate::processor::validate_patch_macs;
-use wa_rs_proto::whatsapp as wa;
+// Tests/benches exercise the raw buffa API.
+#![allow(clippy::disallowed_methods)]
+
+use wacore::appstate::WAPATCH_INTEGRITY;
+use wacore::appstate::hash::{HashState, generate_content_mac, generate_patch_mac};
+use wacore::appstate::keys::expand_app_state_keys;
+use wacore::appstate::processor::validate_patch_macs;
+use waproto::protobuf::Message;
+use waproto::whatsapp as wa;
 
 fn make_mutation(
     op: wa::syncd_mutation::SyncdOperation,
@@ -17,22 +20,41 @@ fn make_mutation(
     index_mac: Vec<u8>,
     value_blob: Option<Vec<u8>>,
 ) -> wa::SyncdMutation {
-    wa::SyncdMutation {
-        operation: Some(op as i32),
-        record: Some(wa::SyncdRecord {
-            index: Some(wa::SyncdIndex {
-                blob: Some(index_mac),
-            }),
-            value: value_blob.map(|b| wa::SyncdValue { blob: Some(b) }),
-            key_id: Some(wa::KeyId {
-                id: Some(key_id.to_vec()),
-            }),
-        }),
+    {
+        let mut proto = wa::SyncdMutation::default();
+        proto.operation = Some(op.into());
+        proto.record = {
+            let mut proto = wa::SyncdRecord::default();
+            proto.index = {
+                let mut proto = wa::SyncdIndex::default();
+                proto.blob = Some(index_mac);
+                proto
+            }
+            .into();
+            proto.value = match value_blob {
+                Some(b) => {
+                    let mut proto = wa::SyncdValue::default();
+                    proto.blob = Some(b);
+                    proto
+                }
+                .into(),
+                None => Default::default(),
+            };
+            proto.key_id = {
+                let mut proto = wa::KeyId::default();
+                proto.id = Some(key_id.to_vec());
+                proto
+            }
+            .into();
+            proto
+        }
+        .into();
+        proto
     }
 }
 
 fn create_value_blob(
-    keys: &wa_rs_core::appstate::keys::ExpandedAppStateKeys,
+    keys: &wacore::appstate::keys::ExpandedAppStateKeys,
     key_id: &[u8],
 ) -> Vec<u8> {
     let iv = [1u8; 16];
@@ -40,7 +62,7 @@ fn create_value_blob(
     let mut content = iv.to_vec();
     content.extend_from_slice(&ciphertext);
     let value_mac = generate_content_mac(
-        wa::syncd_mutation::SyncdOperation::Set,
+        wa::syncd_mutation::SyncdOperation::SET,
         &content,
         key_id,
         &keys.value_mac,
@@ -58,7 +80,7 @@ fn test_has_missing_remove_flag_set_on_remove_without_previous_value() {
 
     // Create a REMOVE mutation for an entry that doesn't exist locally
     let mutations = vec![make_mutation(
-        wa::syncd_mutation::SyncdOperation::Remove,
+        wa::syncd_mutation::SyncdOperation::REMOVE,
         key_id,
         index_mac,
         None,
@@ -86,7 +108,7 @@ fn test_has_missing_remove_flag_not_set_on_set_without_previous_value() {
 
     // Create a SET mutation (new entry, no previous value)
     let mutations = vec![make_mutation(
-        wa::syncd_mutation::SyncdOperation::Set,
+        wa::syncd_mutation::SyncdOperation::SET,
         key_id,
         index_mac,
         Some(value_blob),
@@ -110,7 +132,7 @@ fn test_has_missing_remove_flag_not_set_when_previous_value_exists() {
 
     // Create a REMOVE mutation for an entry that DOES exist locally
     let mutations = vec![make_mutation(
-        wa::syncd_mutation::SyncdOperation::Remove,
+        wa::syncd_mutation::SyncdOperation::REMOVE,
         key_id,
         index_mac.clone(),
         None,
@@ -148,7 +170,7 @@ fn test_lthash_diverges_on_missing_remove() {
 
     let mut state = HashState::default();
     let set_mutation = make_mutation(
-        wa::syncd_mutation::SyncdOperation::Set,
+        wa::syncd_mutation::SyncdOperation::SET,
         key_id,
         index_mac_1.clone(),
         Some(value_blob_1),
@@ -157,15 +179,18 @@ fn test_lthash_diverges_on_missing_remove() {
     assert!(err.is_ok());
 
     // Compute expected hash with the entry
-    let expected_hash_with_entry =
-        WAPATCH_INTEGRITY.subtract_then_add(&[0u8; 128], &[], std::slice::from_ref(&value_mac_1));
+    let expected_hash_with_entry = WAPATCH_INTEGRITY.subtract_then_add(
+        &[0u8; 128],
+        &[] as &[Vec<u8>],
+        std::slice::from_ref(&value_mac_1),
+    );
 
     assert_eq!(state.hash.as_slice(), expected_hash_with_entry.as_slice());
 
     // Now simulate a REMOVE for an entry we DON'T have (index_mac_2)
     let index_mac_2 = vec![2u8; 32];
     let remove_mutation = make_mutation(
-        wa::syncd_mutation::SyncdOperation::Remove,
+        wa::syncd_mutation::SyncdOperation::REMOVE,
         key_id,
         index_mac_2,
         None,
@@ -192,45 +217,47 @@ fn test_external_mutations_decode_from_syncd_mutations() {
     let keys = expand_app_state_keys(&master_key);
 
     let mutation1 = make_mutation(
-        wa::syncd_mutation::SyncdOperation::Set,
+        wa::syncd_mutation::SyncdOperation::SET,
         key_id,
         vec![1u8; 32],
         Some(create_value_blob(&keys, key_id)),
     );
 
     let mutation2 = make_mutation(
-        wa::syncd_mutation::SyncdOperation::Remove,
+        wa::syncd_mutation::SyncdOperation::REMOVE,
         key_id,
         vec![2u8; 32],
         None,
     );
 
     // Encode as SyncdMutations (what external_mutations downloads return)
-    let syncd_mutations = wa::SyncdMutations {
-        mutations: vec![mutation1, mutation2],
+    let syncd_mutations = {
+        let mut proto = wa::SyncdMutations::default();
+        proto.mutations = vec![mutation1, mutation2];
+        proto
     };
 
     let encoded = syncd_mutations.encode_to_vec();
 
     // Decode back
-    let decoded = wa::SyncdMutations::decode(encoded.as_slice()).expect("should decode");
+    let decoded = wa::SyncdMutations::decode_from_slice(&encoded).expect("should decode");
 
     assert_eq!(decoded.mutations.len(), 2);
     assert_eq!(
         decoded.mutations[0].operation,
-        Some(wa::syncd_mutation::SyncdOperation::Set as i32)
+        Some(wa::syncd_mutation::SyncdOperation::SET.into())
     );
     assert_eq!(
         decoded.mutations[1].operation,
-        Some(wa::syncd_mutation::SyncdOperation::Remove as i32)
+        Some(wa::syncd_mutation::SyncdOperation::REMOVE.into())
     );
 }
 
+/// `has_missing_remove` is telemetry about the ltHash arithmetic, not a licence
+/// to skip a comparison. A `snapshotMac` mismatch is reported as divergence
+/// either way — the flag must not change the verdict in either direction.
 #[test]
-fn test_validate_patch_macs_skips_on_has_missing_remove() {
-    // When has_missing_remove is true, MAC validation should not fail
-    // because we expect the hash to diverge
-
+fn test_validate_patch_macs_reports_divergence_regardless_of_has_missing_remove() {
     let master_key = [7u8; 32];
     let keys = expand_app_state_keys(&master_key);
     let key_id = b"test_key";
@@ -243,34 +270,48 @@ fn test_validate_patch_macs_skips_on_has_missing_remove() {
     };
 
     // Create a patch with a snapshot_mac that won't match our state
-    let patch = wa::SyncdPatch {
-        version: Some(wa::SyncdVersion { version: Some(2) }),
-        mutations: vec![],
-        external_mutations: None,
-        snapshot_mac: Some(vec![0u8; 32]), // This won't match our computed MAC
-        patch_mac: None,
-        key_id: Some(wa::KeyId {
-            id: Some(key_id.to_vec()),
-        }),
-        exit_code: None,
-        device_index: None,
-        client_debug_data: None,
+    let mut patch = {
+        let mut proto = wa::SyncdPatch::default();
+        proto.version = {
+            let mut proto = wa::SyncdVersion::default();
+            proto.version = Some(2);
+            proto
+        }
+        .into();
+        proto.snapshot_mac = Some(vec![0u8; 32]); // This won't match our computed MAC
+
+        proto.key_id = {
+            let mut proto = wa::KeyId::default();
+            proto.id = Some(key_id.to_vec());
+            proto
+        }
+        .into();
+        proto
     };
 
-    // Without has_missing_remove, this would fail
-    let result_without_flag =
-        validate_patch_macs(&patch, &state, &keys, collection_name, false, false);
-    assert!(
-        result_without_flag.is_err(),
-        "Should fail MAC validation without has_missing_remove"
-    );
-
-    // With has_missing_remove, this should succeed (MAC mismatch is expected)
-    let result_with_flag = validate_patch_macs(&patch, &state, &keys, collection_name, false, true);
-    assert!(
-        result_with_flag.is_ok(),
-        "Should pass MAC validation with has_missing_remove=true"
-    );
+    // Authenticate the patch envelope while deliberately keeping its aggregate
+    // snapshot MAC divergent from local state.
+    patch.patch_mac = Some(generate_patch_mac(
+        &patch,
+        collection_name,
+        &keys.patch_mac,
+        2,
+    ));
+    for has_missing_remove in [false, true] {
+        let verdict = validate_patch_macs(
+            &patch,
+            &state,
+            &keys,
+            collection_name,
+            false,
+            has_missing_remove,
+        )
+        .expect("a snapshotMAC mismatch is divergence, not a rejected patch");
+        assert!(
+            verdict.snapshot_mac_diverged,
+            "divergence must be reported with has_missing_remove={has_missing_remove}"
+        );
+    }
 }
 
 #[test]
@@ -290,7 +331,7 @@ fn test_mixed_set_and_remove_with_missing_remove() {
     let value_mac_known = value_blob_known[value_blob_known.len() - 32..].to_vec();
 
     let set_known = make_mutation(
-        wa::syncd_mutation::SyncdOperation::Set,
+        wa::syncd_mutation::SyncdOperation::SET,
         key_id,
         index_mac_known.clone(),
         Some(value_blob_known),
@@ -310,19 +351,19 @@ fn test_mixed_set_and_remove_with_missing_remove() {
 
     let mutations = vec![
         make_mutation(
-            wa::syncd_mutation::SyncdOperation::Set,
+            wa::syncd_mutation::SyncdOperation::SET,
             key_id,
             index_mac_new,
             Some(value_blob_new),
         ),
         make_mutation(
-            wa::syncd_mutation::SyncdOperation::Remove,
+            wa::syncd_mutation::SyncdOperation::REMOVE,
             key_id,
             index_mac_known.clone(),
             None,
         ),
         make_mutation(
-            wa::syncd_mutation::SyncdOperation::Remove,
+            wa::syncd_mutation::SyncdOperation::REMOVE,
             key_id,
             index_mac_unknown,
             None,

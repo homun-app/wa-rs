@@ -1,20 +1,54 @@
 
 [package]
-name = "wa-rs"
-version = "0.2.0"
+name = "whatsapp-rust"
+version = "0.8.0"
 edition = "2024"
-authors = [
-    "Fabio Cantone <fabio.cantone@gmail.com>"
-]
+rust-version.workspace = true
+authors = ["João Lucas <jlucaso@hotmail.com>"]
 license = "MIT"
-repository = "https://github.com/homunbot/wa-rs"
+repository = "https://github.com/oxidezap/whatsapp-rust"
 readme = "README.md"
-description = "Async Rust client for WhatsApp Web — fork of whatsapp-rust with stable Rust support"
-keywords = ["whatsapp", "chat", "messaging", "signal-protocol"]
-categories = ["network-programming", "asynchronous"]
+description = "Rust client for WhatsApp Web"
+# Only the explicit [[bench]] targets below are built; never auto-discover
+# benches/*.rs, so a stray untracked file on a reused CI runner can't get
+# compiled as a phantom bench. Same rationale as wacore.
+autobenches = false
+
+[package.metadata.docs.rs]
+features = ["passkey", "plugins"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [workspace]
 members = [
+    ".",
+    "bridge",
+    "examples/voip-cli",
+    "http_clients/ureq-client",
+    "plugins/metrics",
+    "plugins/wam",
+    "plugins/wam-catalog",
+    "storages/sqlite-storage",
+    "tests/bench-integration",
+    "tests/e2e",
+    "tools/whatspec-codegen",
+    "tools/mobile-oracle",
+    "tools/mobile-oracle-android",
+    "tools/web-oracle",
+    "tools/oracle-cli",
+    "tools/oracle-core",
+    "tools/xtask",
+    "tools/oracle-task",
+    "tools/xtask-support",
+    "transports/tokio-transport",
+    "wacore",
+    "wacore/appstate",
+    "wacore/binary",
+    "wacore/derive",
+    "wacore/libsignal",
+    "wacore/noise",
+    "waproto",
+]
+default-members = [
     ".",
     "bridge",
     "http_clients/ureq-client",
@@ -29,103 +63,565 @@ members = [
     "waproto",
 ]
 
+# Minimum supported Rust version. Floor is the stable release CI's
+# "Test Stable (MSRV)" job pins; raise both together (that job's
+# `toolchain:` and this value) when a dependency or language feature needs it.
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.95"
+
+[workspace.lints.clippy]
+# Force the wacore::time abstraction so WASM/deterministic-test builds don't
+# regress. Exceptions carry `#[allow(clippy::disallowed_methods)]` inline.
+disallowed_methods = "deny"
+# Ban std 64-bit atomic types: absent on 32-bit targets (Xtensa/ESP32). Use
+# portable_atomic. Host-only test/bench counters carry an inline allow.
+disallowed_types = "deny"
+# Leftover debugging aids must never reach a release: `dbg!` writes to stderr
+# unconditionally and `todo!` panics at runtime.
+dbg_macro = "deny"
+todo = "deny"
+# The library routes diagnostics through `log`; a stray print bypasses the
+# consumer's logger. Tests and build scripts are exempt (see clippy.toml).
+print_stdout = "warn"
+print_stderr = "warn"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
+unused_qualifications = "warn"
+
 [workspace.dependencies]
-# Shared dependencies
-aes = "0.8.3"
-aes-gcm = { version = "0.10.2", default-features = false, features = ["aes", "alloc", "std"] }
+oracle-core = { path = "tools/oracle-core" }
+unwasm-core = { git = "https://github.com/oxidezap/unwasm.git", rev = "8f798470e9f8c22a9ef40780eee302894fe7bdce" }
+wa-store = { default-features = false, features = ["capture-restore"], git = "https://github.com/oxidezap/whatspec.git", rev = "e86c3d2a72fd6bd5edd12c6abfb36d796dc8e324" }
+xtask-support = { path = "tools/xtask-support" }
+aes = "0.9.2"
+aes-gcm = { version = "0.11.0", default-features = false, features = ["aes", "alloc"] }
 anyhow = { version = "1.0", default-features = false }
-async-channel = { version = "2.5.0", default-features = false }
-async-trait = "0.1.89"
-base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
-bytemuck = { version = "1.22", default-features = false }
-bytes = { version = "1.5", default-features = false, features = ["serde"] }
-chrono = { version = "0.4", default-features = false }
-ctr = { version = "0.9", default-features = false }
-flate2 = { version = "1.1.5", default-features = false, features = ["zlib-rs"] }
+clap = { version = "4", features = ["derive"] }
+async-channel = { version = "2.5.0", default-features = false, features = ["std"] }
+async-lock = { version = "3", default-features = false }
+async-trait = "0.1.91"
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
+bon = { version = "3.9.3", default-features = false, features = ["std"] }
+buffa = { version = "0.9.2", default-features = false, features = ["json"] }
+buffa-build = { version = "0.9.2", default-features = false }
+buffa-descriptor = { version = "0.9.2", default-features = false }
+bytes = { version = "1.12", default-features = false }
+cbc = { version = "0.2", features = ["alloc"] }
+compact_str = { version = "0.10", default-features = false }
+ctr = { version = "0.10", default-features = false }
+diesel = { version = "2.4.0", default-features = false, features = ["sqlite", "r2d2", "32-column-tables"] }
+diesel_migrations = { version = "2.4.0", default-features = false, features = ["sqlite"] }
+divan = { package = "codspeed-divan-compat", version = "=5.0.2" }
+env_logger = { version = "0.11", default-features = false }
+event-listener = { version = "5", default-features = false }
+flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 futures = { version = "0.3", default-features = false, features = ["alloc", "async-await"] }
+getrandom = { version = "0.4", default-features = false }
+hashbrown = { version = "0.17.1", default-features = false }
+heck = "0.5"
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
-hkdf = { version = "0.12.3", default-features = false }
-hmac = { version = "0.12.1", default-features = false, features = ["reset"] }
-iai-callgrind = "0.16"
+hkdf = { version = "0.13.0", default-features = false }
+hmac = { version = "0.13.0", default-features = false }
+itoa = "1"
+# ML-KEM-1024 for PQXDH and ML-KEM-512 for Noise. The portable x86-64
+# PQXDH backend is pinned separately in wacore-libsignal.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 log = "0.4"
-prost = { version = "0.14.1", default-features = false, features = ["std"] }
-prost-build = { version = "0.14.1", default-features = false }
-rand = "0.9"
-rand_core = "0.10"
-serde = { version = "1.0", features = ["derive"] }
+metrics = "0.25"
+portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
+rand = "0.10"
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde-big-array = "0.5"
 serde_json = { version = "1.0", default-features = false }
-sha2 = { version = "0.10.6", default-features = false }
-thiserror = "2.0.17"
-tokio = { version = "1.48.0", default-features = false }
+sha1 = { version = "0.11.0", default-features = false }
+sha2 = { version = "0.11.0", default-features = false }
+wasm-encoder = "0.264"
+wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features"] }
+wasmtime = { version = "48.0.11", default-features = false, features = [
+    "runtime",
+    "anyhow",
+    "cranelift",
+    "std",
+    "threads",
+    "parallel-compilation",
+    "cache",
+    "addr2line",
+    "demangle",
+    "call-hook",
+] }
+# Shared dependencies
+smallvec = "1.15"
+smoothutf8 = { version = "0.2.3", default-features = false }
+subtle = { version = "2.6", default-features = false, features = ["core_hint_black_box"] }
+thiserror = "2.0.19"
+tokio = { version = "1.53.1", default-features = false }
+tracing = { version = "0.1", default-features = false, features = ["attributes"] }
+uuid = { version = "1", default-features = false }
+yoke = "0.8"
+yoke-derive = { version = "0.8", default-features = false }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 # Internal workspace crates
-wa-rs-core = { path = "./wacore", version = "0.2.0" }
-wa-rs-appstate = { path = "./wacore/appstate", version = "0.2.0" }
-wa-rs-binary = { path = "./wacore/binary", version = "0.2.0" }
-wa-rs-derive = { path = "./wacore/derive", version = "0.2.0" }
-wa-rs-libsignal = { path = "./wacore/libsignal", version = "0.2.0" }
-wa-rs-noise = { path = "./wacore/noise", version = "0.2.0" }
-wa-rs-proto = { path = "./waproto", version = "0.2.0" }
+wacore = { path = "./wacore", default-features = false, version = "0.8.0" }
+wacore-appstate = { path = "./wacore/appstate", default-features = false, version = "0.8.0" }
+wacore-binary = { path = "./wacore/binary", default-features = false, version = "0.8.0" }
+wacore-derive = { path = "./wacore/derive", version = "0.8.0" }
+wacore-libsignal = { path = "./wacore/libsignal", version = "0.8.0" }
+wacore-noise = { path = "./wacore/noise", version = "0.8.0" }
+waproto = { path = "./waproto", version = "0.8.0" }
+zerocopy = { version = "0.8.55", default-features = false, features = ["derive"] }
+zlib-rs = { version = "0.6.6", default-features = false, features = ["std", "rust-allocator"] }
 
 [features]
-debug-snapshots = []
-danger-skip-tls-verify = ["wa-rs-tokio-transport?/danger-skip-tls-verify"]
-default = ["sqlite-storage", "tokio-transport", "ureq-client", "tokio-native"]
-ureq-client = ["dep:wa-rs-ureq-http"]
-tokio-transport = ["dep:wa-rs-tokio-transport"]
-signal = ["tokio/signal"]
-sqlite-storage = ["wa-rs-sqlite-storage"]
-tokio-native = ["tokio/rt-multi-thread"]
+# Mobile protocol and SDK using host-supplied runtime, clock, HTTP and storage.
+mobile-core = ["wacore/mobile", "instance-clock", "dep:subtle", "whatsapp-rust-sqlite-storage?/mobile"]
+# Optional native adapter; browser/embedded hosts supply their own transport.
+mobile-transport-native = ["mobile-core", "tokio-transport", "whatsapp-rust-tokio-transport/tcp"]
+instance-clock = ["wacore/instance-clock", "whatsapp-rust-sqlite-storage?/instance-clock"]
+# Source-qualified group parsing requires explicit effective account facts.
+# Kept opt-in to preserve the default runtime footprint.
+generated-group-notifications = []
+# Browser randomness and, when selected, SQLite's wasm-bindgen host hooks.
+js = ["wacore/js", "whatsapp-rust-sqlite-storage?/js"]
+debug-snapshots = ["wacore/debug-snapshots"]
+# Typed interop with the decoded legacy SessionRecord v1 model, for migrating
+# externally produced auth state. Off by default so native clients carry no
+# migration surface.
+legacy-session-interop = ["wacore/legacy-session-interop"]
+# Generation-scoped extension lifecycle. Kept opt-in so ordinary clients do not
+# retain lifecycle state or branches when no extension host is present.
+client-lifecycle = []
+# Build-time native plugin host. Kept opt-in so clients that do not use plugins
+# retain the pre-host binary footprint.
+plugins = ["client-lifecycle"]
+# SHORTCAKE_PASSKEY linking flow. Opt-in so a client that links by QR or pair
+# code carries neither the flow nor any state for it; the core keeps no field
+# and no branch either way. See agent_docs/architecture.md.
+passkey = []
+# Optional observability. Off by default: no `tracing` dep, zero overhead.
+# Emits tracing spans/events only; the application installs the subscriber
+# (and any OpenTelemetry bridge). See examples/observability.rs.
+tracing = ["dep:tracing", "wacore/tracing"]
+# Optional metrics (counters/histograms/gauges via the `metrics` facade). Off by
+# default: no dependency, zero overhead. Emits only; the application installs a
+# recorder (e.g. metrics-exporter-prometheus). See examples/metrics.rs.
+metrics = ["wacore/metrics"]
+# Render raw phone numbers in logs/tracing fields instead of the redacted `pn#<hash>`.
+# Local debugging only; never enable in production.
+tracing-pii = ["wacore/tracing-pii", "wacore-binary/tracing-pii"]
+# Native fixtures for the client-level benchmarks (`benches/`). Not a public
+# API: the module it enables is `#[doc(hidden)]` and exists only so a bench
+# target, which links the crate from outside, can reach the crate-private send
+# internals it measures. Never enable it in a shipping build.
+bench-harness = ["tokio-runtime", "tokio/rt-multi-thread", "tokio/test-util", "dep:wacore-noise", "wacore-noise/test-util"]
+# Native integration fixtures only. Never enable in a shipping dependency.
+test-support = ["voip-runtime", "tokio-runtime", "dep:wacore-noise", "wacore-noise/test-util"]
+danger-skip-tls-verify = ["whatsapp-rust-tokio-transport?/danger-skip-tls-verify"]
+default = [
+    "sqlite-storage",
+    "sqlite-storage-bundled",
+    "tokio-transport",
+    "tokio-runtime",
+    "ureq-client",
+    "tokio-native",
+    "signal",
+    "ring",
+]
+# Rustls crypto provider forwarded to the Tokio transport and ureq HTTP client.
+# `ring` stays in `default` for existing builds; disable default features and
+# enable `aws-lc-rs` (or neither, when installing a process-wide
+# `rustls::crypto::CryptoProvider`) to build the HTTP and WebSocket adapters
+# without `ring`. The DTLS stack still uses `ring` with `voip`.
+ring = [
+    "whatsapp-rust-tokio-transport?/ring",
+    "whatsapp-rust-ureq-http-client?/ring",
+]
+aws-lc-rs = [
+    "whatsapp-rust-tokio-transport?/aws-lc-rs",
+    "whatsapp-rust-ureq-http-client?/aws-lc-rs",
+]
+ureq-client = ["dep:whatsapp-rust-ureq-http-client"]
+tokio-transport = ["dep:whatsapp-rust-tokio-transport"]
+tokio-runtime = ["dep:tokio"]
+signal = ["tokio-runtime", "tokio/signal"]
+sqlite-storage = ["whatsapp-rust-sqlite-storage"]
+sqlite-storage-bundled = ["sqlite-storage", "whatsapp-rust-sqlite-storage/bundled-sqlite"]
+tokio-native = ["tokio-runtime", "tokio/rt-multi-thread"]
+# The portable half of the VoIP runtime: call signaling, the facade, and the orchestration around
+# `wacore`'s sans-IO engine. It owns no socket and names no clock, so it builds wherever `wacore`
+# does -- wasm32 included. What it does NOT bring is a way onto the wire; see `voip-relay-native`.
+#
+# It does not pull `tokio-runtime` either. The executor a call is driven on is the client's own
+# `Arc<dyn Runtime>`, and the only thing in this half that ever named Tokio was one `run_call_tokio`
+# call in the facade -- every clock and every timeout already went through `wacore::runtime`. A
+# native build gets `tokio-runtime` back through `voip-relay-native`, which genuinely needs it.
+voip-runtime = ["voip-control", "voip-engine-wacore"]
+# The neutral control-plane media contract, re-exported from `wacore::voip_control` as
+# `whatsapp_rust::voip_control`. Its API names no `wacore::voip` type, so this feature compiles with
+# the engine off. It is the boundary a media backend implements; it carries no backend itself.
+#
+# This feature carries the call flow, not only the contract: `src/voip` (the facade, the registry,
+# the signaling state) and `src/client/voip.rs` are gated on it, and they compile with the engine
+# off by naming the neutral `wacore::voip_control` types. The resident engine backend below is the
+# only part that turns `wacore/voip` on. Starting media on a `voip-control`-only build with no
+# injected backend is the typed `MediaSetupError::NoBackend`, never a panic or a silent no-op.
+voip-control = ["wacore/voip-control"]
+# The resident backend that implements `voip-control`'s traits on top of `wacore::voip`'s engine:
+# spec validation, command dispatch, and stats publication. Events need no translation: the public
+# event type is the engine's own event type under its seam name. This is the only media feature
+# that turns `wacore/voip` on.
+voip-engine-wacore = ["voip-control", "wacore/voip"]
+# The native relay media transport: one UDP socket per call, DTLS, SCTP, and the pre-negotiated
+# DataChannel over them. This is the half that cannot exist on wasm32 or espidf, so it is the half
+# that is its own feature -- a page supplies its own `RelayTransportProvider` (an `RTCPeerConnection`
+# reaches the same relay) through `Client::set_relay_transport_provider`, and needs none of this.
+voip-relay-native = [
+    "voip-runtime",
+    "tokio-runtime",
+    "tokio/macros",
+    "tokio/net",
+    "dep:rcgen",
+    "dep:rtc-dtls",
+    "dep:rtc-sctp",
+    "dep:rtc-datachannel",
+    "dep:rtc-shared",
+]
+# Backwards-compatible full profile: preserves both codec adapters from the former single feature,
+# and the native relay every consumer of `voip` has always been getting.
+voip = ["voip-mlow", "voip-libopus", "voip-relay-native"]
+# Codec-bypass profile: raw MLOW/Opus payloads supplied by the application, no codec linked.
+voip-encoded = ["voip-runtime"]
+# Explicit spelling for consumers that assemble feature sets instead of using `voip`.
+voip-mlow = ["voip-runtime", "wacore/voip-mlow"]
+# Optional PCM adapter for standard Opus, including MLOW's CELT escape. Encoded I/O needs no libopus.
+voip-libopus = ["voip-encoded", "dep:opus"]
 
 [dependencies]
-anyhow = { workspace = true }
 async-channel = { workspace = true }
+async-lock = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+bon = { workspace = true }
 bytes = { workspace = true }
-chrono = { workspace = true, features = ["clock", "serde"] }
-dashmap = "6.1.0"
-env_logger = { version = "0.11", default-features = false }
+event-listener = { workspace = true }
+futures = { workspace = true, features = ["std"] }
+flate2 = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+smallvec = { workspace = true, features = ["union"] }
+hashbrown = { workspace = true }
 hex = { workspace = true }
+itoa = { workspace = true }
 log = { workspace = true }
-moka = { version = "0.12.12", features = ["future"] }
-prost = { workspace = true }
+opus = { version = "0.4", optional = true }
+portable-atomic = { workspace = true }
 rand = { workspace = true }
-rand_core = { workspace = true }
+# The sans-IO media stack for `voip`. Keep these exact pins on the same release: the crates share
+# public types, and a `cargo update` that silently moved the stack could break a call at runtime
+# rather than at compile time. `crypto-ring` (the default) rather
+# than aws-lc-rs because `ring` is already compiled here for rustls, via the websocket transport and
+# the HTTP client, so the media stack costs no new crypto crate.
+# Named directly only to pin the DTLS certificate algorithm (see
+# `dtls_config`). Already in the tree under rtc-dtls, with the same ring
+# backend it selects there.
+rcgen = { version = "0.14", optional = true, default-features = false, features = ["ring"] }
+rtc-datachannel = { version = "=0.21.1", optional = true }
+rtc-dtls = { version = "=0.21.1", optional = true, default-features = false, features = [
+    "crypto-ring",
+] }
+rtc-sctp = { version = "=0.21.1", optional = true }
+# The vocabulary crate of the three above: they take and return its `TransportProtocol` and `Error`
+# in public signatures and none of them re-exports it, so a caller that has to name a transport
+# protocol or tell a peer close apart from a corrupt datagram needs it directly. Adds no crate to
+# the tree; it is already there under the other three.
+rtc-shared = { version = "=0.21.1", optional = true, default-features = false }
 scopeguard = "1.2"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
-wa-rs-core = { workspace = true }
-wa-rs-binary = { workspace = true }
-wa-rs-proto = { workspace = true }
-wa-rs-sqlite-storage = { path = "./storages/sqlite-storage", version = "0.2.0", optional = true }
-wa-rs-tokio-transport = { path = "./transports/tokio-transport", version = "0.2.0", optional = true }
-wa-rs-ureq-http = { path = "./http_clients/ureq-client", version = "0.2.0", optional = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
+tracing = { workspace = true, optional = true }
+wacore = { workspace = true }
+wacore-binary = { workspace = true }
+wacore-noise = { path = "./wacore/noise", version = "0.8.0", optional = true }
+waproto = { workspace = true }
+subtle = { workspace = true, optional = true }
+zeroize = { workspace = true }
+whatsapp-rust-sqlite-storage = { path = "./storages/sqlite-storage", version = "0.8.0", optional = true, default-features = false }
+whatsapp-rust-tokio-transport = { path = "./transports/tokio-transport", version = "0.8.0", optional = true, default-features = false }
+whatsapp-rust-ureq-http-client = { path = "./http_clients/ureq-client", version = "0.8.0", optional = true, default-features = false }
+
+# wasm32-unknown-unknown has no default getrandom backend, so make the browser
+# one available (the only valid choice there) to build the crate standalone:
+# CI wasm guard + downstream consumers like whatsapp-rust-bridge. Gated to the
+# unknown-unknown triple per getrandom's guidance so wasm32-wasi/emscripten keep
+# their own backends and don't pull wasm-bindgen/js-sys. Backend is still
+# selected via `--cfg getrandom_backend="wasm_js"` in RUSTFLAGS; no native effect.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+send_wrapper = { version = "0.6", features = ["futures"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+parking_lot = "=0.13.0"
+# Warm both process-global tables retained by the native dependency graph.
+parking_lot_012 = { package = "parking_lot", version = "=0.12.5" }
 
 [dev-dependencies]
+anyhow = { workspace = true, features = ["std"] }
+aes = { workspace = true }
+cbc = { workspace = true, features = ["block-padding"] }
+# The startup-retention test ages a pending-inbound row directly, since the
+# backend trait exposes no UPDATE. Dev-only; the crate already links diesel
+# through `whatsapp-rust-sqlite-storage` in production.
+diesel = { workspace = true }
+divan = { workspace = true }
+dhat = "0.3"
+env_logger = { workspace = true }
+# URL parser for the benchmark example's mock admin endpoint derivation.
+# Dev-only so production builds carry no new dependency; already in the tree
+# via the Tokio transport, so this adds no new crate to compile.
+http = "1"
+# `total_listeners()` (how tests observe that a waiter parked) is std-gated.
+event-listener = { workspace = true, features = ["std"] }
+hkdf = { workspace = true }
+hmac = { workspace = true }
+# Raises real SIGINT/SIGTERM at the current process in the shutdown-signal test.
+libc = "0.2"
+# Must track the workspace `metrics` facade line: a recorder installed
+# through a different `metrics` major is a separate global and never sees
+# the counters wacore emits.
+metrics-exporter-prometheus = "0.19"
+# Parses the crate sources in tests/error_surface.rs. Text scanning silently
+# missed error enums whose doc comments carried unbalanced braces.
 qrcode = { version = "0.13", default-features = false }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
-uuid = { version = "1.0", features = ["v4"] }
+syn = { version = "3.0", features = ["full", "visit"] }
+tokio = { workspace = true, features = ["full", "test-util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { workspace = true, features = ["v4"] }
+wacore = { workspace = true, features = ["test-util"] }
+wacore-noise = { path = "./wacore/noise", features = ["test-util"] }
 
+[lints]
+workspace = true
+
+# Explicit host policy; does not change the library's automatic presence default.
+[[example]]
+name = "manual_presence"
+test = true
+required-features = ["sqlite-storage", "tokio-runtime", "tokio-transport", "ureq-client", "signal"]
+
+# The demo client. Needs only the package default features, so a plain
+# `cargo build --example demo` works without `required-features`.
+[[example]]
+name = "demo"
+test = true
+
+# The mock-capable benchmark client. `test = true` makes its `#[cfg(test)]`
+# config tests a nextest target, so the default CI run executes them instead of
+# only compiling the example. `required-features` names what the example
+# actually needs to link (runtime, transport, HTTP client — all in `default`),
+# so `--no-default-features` builds still skip it. `danger-skip-tls-verify`
+# stays an opt-in Cargo feature for talking to the mock's own-root TLS chain,
+# never a build requirement.
 [[example]]
 name = "benchmark"
-required-features = ["danger-skip-tls-verify"]
+test = true
+required-features = ["tokio-runtime", "tokio-transport", "ureq-client"]
+
+[[example]]
+name = "observability"
+required-features = ["tracing"]
+
+[[example]]
+name = "metrics"
+required-features = ["metrics"]
+
+# Manual retained-heap diagnostic, kept out of CodSpeed's benchmark discovery.
+# Build with --profile bench to match the client_receive compiler settings.
+[[example]]
+name = "receive_footprint"
+test = false
+required-features = ["bench-harness"]
+
+[[example]]
+name = "lid_pn_footprint"
+test = false
+required-features = ["bench-harness"]
+
+# Client-level group-send sweep. `required-features` keeps the fixture out of
+# an ordinary `cargo bench`/`cargo build --all-targets`, which would otherwise
+# fail to find `whatsapp_rust::bench_support`.
+[[bench]]
+name = "client_group_send"
+harness = false
+required-features = ["bench-harness"]
+
+[[bench]]
+name = "client_receive"
+harness = false
+required-features = ["bench-harness"]
+
+[[bench]]
+name = "client_ping_pong"
+harness = false
+required-features = ["bench-harness"]
+
+[[bench]]
+name = "connected_idle"
+harness = false
+required-features = ["bench-harness", "sqlite-storage"]
+
+[[test]]
+name = "connected_idle_lifecycle"
+required-features = ["bench-harness"]
+
+# The CI feature suite and registered event-fixtures consumer run this target.
+# Keep its dispatcher fixture out of ordinary production example builds.
+[[test]]
+name = "event_delivery_public"
+required-features = ["bench-harness"]
+
+[[example]]
+name = "connected_idle"
+test = true
+required-features = ["bench-harness", "sqlite-storage"]
+
+[[example]]
+name = "offline_replay_timing"
+required-features = ["bench-harness", "sqlite-storage"]
+
+[[example]]
+name = "pairing_test"
+required-features = ["sqlite-storage", "tokio-runtime", "tokio-transport", "ureq-client", "signal"]
+
+[[example]]
+name = "qr_to_file"
+
+[[bench]]
+name = "client_dm_send"
+harness = false
+required-features = ["bench-harness"]
+
+[[bench]]
+name = "appstate_prefetch"
+harness = false
+required-features = ["bench-harness"]
+
+[[bench]]
+name = "client_group_scale"
+harness = false
+required-features = ["bench-harness"]
+
+# The inbound counterpart: the non-message stanzas (`<receipt>`, `<presence>`,
+# `<notification>`, `<ack>`) the read loop handles without a decrypt. Its
+# regression signal is bytes per stanza, not wall time; the target's own header
+# says why.
+[[bench]]
+name = "inbound_stanza"
+harness = false
+required-features = ["bench-harness"]
+
+# These benchmarks use internal cache types. Select bench-harness explicitly,
+# as the CodSpeed client shard does; a self dev-dependency also enables that
+# fixture in ordinary examples and changes the shipping demo's feature graph.
+[[bench]]
+name = "jid_keyed_cache"
+harness = false
+required-features = ["bench-harness"]
+
+# USync normalization + spec build: pure `wacore`/`wacore-binary` calls, no
+# runtime or `bench-harness`; this remains available in plain `cargo bench`.
+[[bench]]
+name = "client_usync"
+harness = false
+
+# Warm `LidPnCache` hit/miss through the benchmark-only cache facade.
+[[bench]]
+name = "client_identity_cache"
+harness = false
+required-features = ["bench-harness"]
+
+# Internal `Cache` write/evict/sweep terms around the read path.
+[[example]]
+name = "sqlite_first_dm"
+required-features = ["bench-harness", "sqlite-storage"]
+
+[[bench]]
+name = "client_cache_maint"
+harness = false
+required-features = ["bench-harness"]
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 debug = false
-lto = true
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
 incremental = false
 
-# Benchmark profile: optimized but without aggressive LTO that breaks iai-callgrind
+# Off-hot-path crates run per connection / sync / request, not per message,
+# so size-optimizing them shrinks the binary at no measurable throughput cost.
+# The per-message/per-frame crypto/protocol crates (libsignal, wacore-binary,
+# waproto, aes, sha2, hkdf, flate2, curve25519, wacore-noise) stay at
+# opt-level 3 — wacore-noise's NoiseCipher runs the transport AEAD per frame,
+# so despite owning the once-per-connection handshake it is not handshake-only.
+# z = persistence (Diesel/SQLite, I/O-bound), media HTTP (ureq, network-bound),
+# and TLS PKI.
+[profile.release.package.diesel]
+opt-level = "z"
+[profile.release.package.diesel_migrations]
+opt-level = "z"
+[profile.release.package.r2d2]
+opt-level = "z"
+[profile.release.package.whatsapp-rust-sqlite-storage]
+opt-level = "z"
+[profile.release.package.ureq]
+opt-level = "z"
+[profile.release.package.ureq-proto]
+opt-level = "z"
+[profile.release.package.whatsapp-rust-ureq-http-client]
+opt-level = "z"
+[profile.release.package.rustls-webpki]
+opt-level = "z"
+[profile.release.package.webpki-roots]
+opt-level = "z"
+[profile.release.package.http]
+opt-level = "z"
+# s = data-path framing kept a notch faster than z: low throughput for a chat
+# client, but still touched on every frame/record.
+[profile.release.package.rustls]
+opt-level = "s"
+[profile.release.package.tokio-websockets]
+opt-level = "s"
+[profile.release.package.whatsapp-rust-tokio-transport]
+opt-level = "s"
+[profile.release.package.wacore-appstate]
+opt-level = "s"
+[profile.release.package.serde_json]
+opt-level = "s"
+# The bundled SQLite amalgamation (sqlite3.c) — cargo exports OPT_LEVEL to the
+# build script and the cc crate maps it to -Oz. The C core was the one crate
+# the per-package sweep above missed; same I/O-bound tradeoff as diesel.
+[profile.release.package.libsqlite3-sys]
+opt-level = "z"
+
+# Benchmark profile: release-grade codegen, but thin LTO keeps bench builds
+# fast (release uses fat LTO) and debug symbols stay for local profiling.
 [profile.bench]
 inherits = "release"
 lto = "thin"
+debug = 1
+strip = false
+
+# Profiling: optimized with debug symbols for DHAT / heaptrack / perf
+[profile.profiling]
+inherits = "release"
 debug = 1
 strip = false

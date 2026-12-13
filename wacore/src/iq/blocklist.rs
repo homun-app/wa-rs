@@ -1,35 +1,39 @@
 //! Blocklist IQ types and specifications.
 //!
 //! This module provides type-safe structures for blocklist operations following
-//! the `ProtocolNode` pattern defined in `wa_rs_core/src/protocol.rs`.
+//! the `ProtocolNode` pattern defined in `wacore/src/protocol.rs`.
 
-use crate::StringEnum;
-use crate::iq::node::{optional_child, optional_u64};
+use crate::WireEnum;
+use crate::iq::node::optional_child;
 use crate::iq::spec::IqSpec;
 use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
-use anyhow::{Result, anyhow};
 use log::warn;
-use wa_rs_binary::builder::NodeBuilder;
-use wa_rs_binary::jid::{Jid, SERVER_JID};
-use wa_rs_binary::node::{Node, NodeContent};
+use std::convert::Infallible;
+use wacore_binary::builder::NodeBuilder;
+use wacore_binary::{Jid, Server};
+use wacore_binary::{Node, NodeContent, NodeRef};
 /// IQ namespace for blocklist operations.
 pub const BLOCKLIST_IQ_NAMESPACE: &str = "blocklist";
 /// Action to perform on a blocklist entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, StringEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireEnum)]
 pub enum BlocklistAction {
-    #[str = "block"]
+    #[wire = "block"]
     Block,
-    #[str = "unblock"]
+    #[wire = "unblock"]
     Unblock,
 }
-/// Request node for updating blocklist.
-///
-/// Wire format: `<item action="block|unblock" jid="...@s.whatsapp.net"/>`
-#[derive(Debug, Clone)]
+/// Wire requires `jid` in LID and an additional `pn_jid` (PN) when blocking;
+/// servers reject PN-only blocks.
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "item")]
 pub struct BlocklistItemRequest {
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
+    #[attr(name = "action", string_enum)]
     pub action: BlocklistAction,
+    #[attr(name = "pn_jid", jid, optional)]
+    pub pn_jid: Option<Jid>,
 }
 
 impl BlocklistItemRequest {
@@ -37,6 +41,7 @@ impl BlocklistItemRequest {
         Self {
             jid: jid.clone(),
             action,
+            pn_jid: None,
         }
     }
 
@@ -47,76 +52,25 @@ impl BlocklistItemRequest {
     pub fn unblock(jid: &Jid) -> Self {
         Self::new(jid, BlocklistAction::Unblock)
     }
-}
 
-impl ProtocolNode for BlocklistItemRequest {
-    fn tag(&self) -> &'static str {
-        "item"
-    }
-
-    fn into_node(self) -> Node {
-        NodeBuilder::new("item")
-            .attr("action", self.action.as_str())
-            .attr("jid", self.jid.to_string())
-            .build()
-    }
-
-    fn try_from_node(node: &Node) -> Result<Self> {
-        if node.tag != "item" {
-            return Err(anyhow!("expected <item>, got <{}>", node.tag));
+    /// Construct a block request with the LID and PN required on the wire.
+    pub fn block_with_pn(lid: &Jid, pn_jid: &Jid) -> Self {
+        Self {
+            pn_jid: Some(pn_jid.clone()),
+            ..Self::new(lid, BlocklistAction::Block)
         }
-
-        let mut attrs = node.attrs();
-        let action_str = attrs
-            .optional_string("action")
-            .ok_or_else(|| anyhow!("missing action attribute"))?;
-        let action = BlocklistAction::try_from(action_str)?;
-        let jid = attrs.optional_jid("jid");
-        if let Err(e) = attrs.finish() {
-            return Err(anyhow!("{e}"));
-        }
-        let jid = jid.ok_or_else(|| anyhow!("missing jid attribute"))?;
-
-        Ok(Self { jid, action })
     }
 }
 /// A single blocklist entry from the response.
 ///
 /// Wire format: `<item jid="...@s.whatsapp.net" t="1234567890"/>`
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "item")]
 pub struct BlocklistEntry {
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
+    #[attr(name = "t", u64)]
     pub timestamp: Option<u64>,
-}
-
-impl ProtocolNode for BlocklistEntry {
-    fn tag(&self) -> &'static str {
-        "item"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("item").attr("jid", self.jid.to_string());
-        if let Some(t) = self.timestamp {
-            builder = builder.attr("t", t.to_string());
-        }
-        builder.build()
-    }
-
-    fn try_from_node(node: &Node) -> Result<Self> {
-        if node.tag != "item" {
-            return Err(anyhow!("expected <item>, got <{}>", node.tag));
-        }
-
-        let mut attrs = node.attrs();
-        let jid = attrs.optional_jid("jid");
-        if let Err(e) = attrs.finish() {
-            return Err(anyhow!("{e}"));
-        }
-        let jid = jid.ok_or_else(|| anyhow!("missing jid attribute"))?;
-        let timestamp = optional_u64(node, "t");
-
-        Ok(Self { jid, timestamp })
-    }
 }
 
 /// Response containing the blocklist entries.
@@ -128,6 +82,8 @@ pub struct BlocklistResponse {
 }
 
 impl ProtocolNode for BlocklistResponse {
+    type Error = Infallible;
+
     fn tag(&self) -> &'static str {
         "list"
     }
@@ -137,7 +93,7 @@ impl ProtocolNode for BlocklistResponse {
         NodeBuilder::new("list").children(children).build()
     }
 
-    fn try_from_node(node: &Node) -> Result<Self> {
+    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
         // Response can be either:
         // 1. <list><item .../></list>
         // 2. Direct <item .../> children in the response node
@@ -146,13 +102,10 @@ impl ProtocolNode for BlocklistResponse {
         } else {
             node.get_children_by_tag("item")
         }
-        .filter_map(|item| match BlocklistEntry::try_from_node(item) {
+        .filter_map(|item| match BlocklistEntry::try_from_node_ref(item) {
             Ok(entry) => Some(entry),
             Err(e) => {
-                warn!(
-                    target: "blocklist",
-                    "Failed to parse blocklist entry: {e}"
-                );
+                warn!(target: "blocklist", "Failed to parse blocklist entry: {e}");
                 None
             }
         })
@@ -167,14 +120,28 @@ pub struct GetBlocklistSpec;
 
 impl IqSpec for GetBlocklistSpec {
     type Response = Vec<BlocklistEntry>;
+    type Error = Infallible;
 
     fn build_iq(&self) -> InfoQuery<'static> {
-        InfoQuery::get(BLOCKLIST_IQ_NAMESPACE, Jid::new("", SERVER_JID), None)
+        InfoQuery::get(BLOCKLIST_IQ_NAMESPACE, Jid::new("", Server::Pn), None)
     }
 
-    fn parse_response(&self, response: &Node) -> Result<Self::Response> {
-        let blocklist = BlocklistResponse::try_from_node(response)?;
-        Ok(blocklist.entries)
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        // BlocklistResponse checks for a <list> child or direct <item> children
+        let entries = if let Some(list) = response.get_optional_child("list") {
+            list.get_children_by_tag("item")
+        } else {
+            response.get_children_by_tag("item")
+        }
+        .filter_map(|item| match BlocklistEntry::try_from_node_ref(item) {
+            Ok(entry) => Some(entry),
+            Err(e) => {
+                warn!(target: "blocklist", "Failed to parse blocklist entry: {e}");
+                None
+            }
+        })
+        .collect();
+        Ok(entries)
     }
 }
 
@@ -202,25 +169,32 @@ impl UpdateBlocklistSpec {
             request: BlocklistItemRequest::unblock(jid),
         }
     }
+
+    /// Construct a block spec with the LID and PN required on the wire.
+    pub fn block_with_pn(lid: &Jid, pn_jid: &Jid) -> Self {
+        Self {
+            request: BlocklistItemRequest::block_with_pn(lid, pn_jid),
+        }
+    }
 }
 
 impl IqSpec for UpdateBlocklistSpec {
     type Response = ();
+    type Error = Infallible;
 
     fn build_iq(&self) -> InfoQuery<'static> {
         InfoQuery::set(
             BLOCKLIST_IQ_NAMESPACE,
-            Jid::new("", SERVER_JID),
+            Jid::new("", Server::Pn),
             Some(NodeContent::Nodes(vec![self.request.clone().into_node()])),
         )
     }
 
-    fn parse_response(&self, _response: &Node) -> Result<Self::Response> {
+    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         Ok(())
     }
 }
 #[cfg(test)]
-#[allow(deprecated)]
 mod tests {
     use super::*;
 
@@ -245,8 +219,12 @@ mod tests {
         let node = request.into_node();
 
         assert_eq!(node.tag, "item");
-        assert_eq!(node.attrs().string("action"), "block");
-        assert_eq!(node.attrs().string("jid"), "1234567890@s.whatsapp.net");
+        assert!(node.attrs.get("action").is_some_and(|v| v == "block"));
+        assert!(
+            node.attrs
+                .get("jid")
+                .is_some_and(|v| v == "1234567890@s.whatsapp.net")
+        );
     }
 
     #[test]
@@ -259,8 +237,12 @@ mod tests {
         let node = entry.into_node();
 
         assert_eq!(node.tag, "item");
-        assert_eq!(node.attrs().string("jid"), "1234567890@s.whatsapp.net");
-        assert_eq!(node.attrs().string("t"), "1234567890");
+        assert!(
+            node.attrs
+                .get("jid")
+                .is_some_and(|v| v == "1234567890@s.whatsapp.net")
+        );
+        assert!(node.attrs.get("t").is_some_and(|v| v == "1234567890"));
     }
 
     #[test]
@@ -321,5 +303,37 @@ mod tests {
 
         let unblock_spec = UpdateBlocklistSpec::unblock(&jid);
         assert_eq!(unblock_spec.request.action, BlocklistAction::Unblock);
+    }
+
+    #[test]
+    fn test_block_with_pn_emits_pn_jid_attr() {
+        let lid: Jid = "12345678901234@lid".parse().unwrap();
+        let pn: Jid = "5511999999999@s.whatsapp.net".parse().unwrap();
+        let request = BlocklistItemRequest::block_with_pn(&lid, &pn);
+        let node = request.into_node();
+
+        assert_eq!(node.tag, "item");
+        assert!(node.attrs.get("action").is_some_and(|v| v == "block"));
+        assert!(
+            node.attrs
+                .get("jid")
+                .is_some_and(|v| v == "12345678901234@lid")
+        );
+        assert!(
+            node.attrs
+                .get("pn_jid")
+                .is_some_and(|v| v == "5511999999999@s.whatsapp.net")
+        );
+    }
+
+    #[test]
+    fn test_unblock_omits_pn_jid_attr() {
+        let lid: Jid = "12345678901234@lid".parse().unwrap();
+        let request = BlocklistItemRequest::unblock(&lid);
+        let node = request.into_node();
+
+        assert_eq!(node.tag, "item");
+        assert!(node.attrs.get("action").is_some_and(|v| v == "unblock"));
+        assert!(node.attrs.get("pn_jid").is_none());
     }
 }

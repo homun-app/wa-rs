@@ -1,32 +1,57 @@
 [package]
-name = "wa-rs-binary"
-version = "0.2.0"
+name = "wacore-binary"
+version = "0.8.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
 license = "MIT"
-repository = "https://github.com/homunbot/wa-rs"
+repository = "https://github.com/oxidezap/whatsapp-rust"
 description = "Binary data and constants for WhatsApp protocol"
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
-default = []
-serde = ["dep:serde"]
+serde = ["dep:serde", "compact_str/serde", "smallvec/serde"]
+# Render raw phone numbers in `Jid::observe()` instead of the redacted `pn#<hash>`.
+# Local debugging only; never enable in production.
+tracing-pii = []
 
 [dependencies]
-flate2 = { workspace = true }
-phf = { version = "0.13.1", default-features = false }
+bytes = { workspace = true }
+compact_str = { workspace = true }
+itoa = { workspace = true }
 serde = { workspace = true, optional = true }
+smallvec = { workspace = true }
+smoothutf8 = { workspace = true }
+stable_deref_trait = "1.2.1"
+yoke = { workspace = true }
+# The derive crate avoids yoke's transitive ZeroFrom derive.
+yoke-derive = { workspace = true }
+zlib-rs = { workspace = true }
 
-[build-dependencies]
-phf_codegen = "0.13.1"
-serde = { workspace = true, features = ["alloc"] }
-serde_json = { workspace = true, features = ["std"] }
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+siphasher = "1.0"
 
 [dev-dependencies]
-iai-callgrind = { workspace = true }
+siphasher = "1.0"
+divan = { workspace = true }
+flate2 = { workspace = true }
+proptest = "1.11.0"
+serde_json = { workspace = true, features = ["std"] }
 
 [[bench]]
 name = "binary_benchmark"
+harness = false
+
+[[bench]]
+name = "jid_benchmark"
+harness = false
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "group_fanout_benchmark"
 harness = false

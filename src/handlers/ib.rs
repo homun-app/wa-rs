@@ -1,10 +1,17 @@
 use super::traits::StanzaHandler;
 use crate::client::Client;
-use crate::types::events::{Event, OfflineSyncCompleted, OfflineSyncPreview};
+use crate::types::events::{
+    ClientExpirationChanged, DirtyState, Event, EventKind, OfflineSyncPreview,
+};
 use async_trait::async_trait;
-use log::{debug, warn};
+use futures::FutureExt;
+use log::{debug, info, warn};
 use std::sync::Arc;
-use wa_rs_binary::node::{Node, NodeContent};
+use wacore::appstate::patch_decode::WAPatchName;
+use wacore::iq::dirty::{DirtyBit, DirtyType};
+use wacore::stanza::ib::InfoBulletinType;
+use wacore::store::commands::DeviceCommand;
+use wacore::store::device::{ClientExpirationUpdate, ServerClientExpiration};
 
 /// Handler for `<ib>` (information broadcast) stanzas.
 ///
@@ -14,128 +21,999 @@ use wa_rs_binary::node::{Node, NodeContent};
 /// - Offline sync previews and completion notifications
 /// - Thread metadata
 #[derive(Default)]
-pub struct IbHandler;
+pub(crate) struct IbHandler;
 
-#[async_trait]
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl StanzaHandler for IbHandler {
-    fn tag(&self) -> &'static str {
-        "ib"
-    }
-
-    async fn handle(&self, client: Arc<Client>, node: Arc<Node>, _cancelled: &mut bool) -> bool {
-        handle_ib_impl(client, &node).await;
+    async fn handle(
+        &self,
+        client: Arc<Client>,
+        node: Arc<wacore_binary::OwnedNodeRef>,
+        _cancelled: &mut bool,
+    ) -> bool {
+        handle_ib_impl(client, node.get()).await;
         true
     }
 }
 
-async fn handle_ib_impl(client: Arc<Client>, node: &Node) {
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "wa.recv.ib", level = "debug", skip_all)
+)]
+async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) {
+    // Opened on entry, before any await in this handler (offline completion
+    // and client expiration both await), so dirty work raised by this
+    // bulletin stays attributed to the connection that sent it even if a
+    // reconnect lands while a later child is handled. Both barrier classes
+    // share it. Spawned rather than awaited: the clean IQs are answered by
+    // the read loop this handler runs on, so awaiting one inline would
+    // deadlock waiting for a response nobody can deliver.
+    let scope = client.sync_scope(None);
+    let mut waiting_bits: Vec<DirtyBit> = Vec::new();
+    let mut immediate_bits: Vec<DirtyBit> = Vec::new();
     for child in node.children().unwrap_or_default() {
-        match child.tag.as_str() {
-            "dirty" => {
+        match InfoBulletinType::try_from(child.tag.as_ref()).unwrap_or(InfoBulletinType::Unknown) {
+            InfoBulletinType::Dirty => {
                 let mut attrs = child.attrs();
-                let dirty_type = match attrs.optional_string("type") {
+                let dirty_type_str = match attrs.optional_string("type") {
                     Some(t) => t.to_string(),
                     None => {
                         warn!("Dirty notification missing 'type' attribute");
                         continue;
                     }
                 };
-                let timestamp = attrs.optional_string("timestamp").map(|s| s.to_string());
+                let timestamp_str = attrs.optional_string("timestamp");
+
+                let bit = match DirtyBit::from_raw(&dirty_type_str, timestamp_str.as_deref()) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        warn!("Invalid dirty notification: {e}");
+                        continue;
+                    }
+                };
+
+                if client.core.event_bus.has_handler_for(EventKind::DirtyState) {
+                    client.core.event_bus.dispatch(Event::DirtyState(
+                        DirtyState::builder()
+                            .dirty_type(bit.dirty_type.clone())
+                            .maybe_timestamp(bit.timestamp)
+                            .build(),
+                    ));
+                }
 
                 debug!(
-                    "Received dirty state notification for type: '{dirty_type}'. Sending clean IQ."
+                    "Received dirty state notification for type: '{dirty_type_str}'. Sending clean IQ."
                 );
 
-                let client_clone = client.clone();
-
-                tokio::spawn(async move {
-                    if let Err(e) = client_clone
-                        .clean_dirty_bits(&dirty_type, timestamp.as_deref())
-                        .await
-                    {
-                        warn!("Failed to send clean dirty bits IQ: {e:?}");
-                    }
-                });
+                if matches!(
+                    bit.dirty_type,
+                    DirtyType::Groups | DirtyType::NewsletterMetadata
+                ) {
+                    waiting_bits.push(bit);
+                } else {
+                    immediate_bits.push(bit);
+                }
             }
-            "edge_routing" => {
+            InfoBulletinType::EdgeRouting => {
                 // Edge routing info is used for optimized reconnection to WhatsApp servers.
                 // When present, it should be sent as a pre-intro before the Noise handshake.
                 // Format on wire: ED (2 bytes) + length (3 bytes BE) + routing_data + WA header
-                if let Some(routing_info_node) = child.get_optional_child("routing_info") {
-                    if let Some(NodeContent::Bytes(routing_bytes)) = &routing_info_node.content {
-                        if !routing_bytes.is_empty() {
-                            debug!(
-                                "Received edge routing info ({} bytes), storing for reconnection",
-                                routing_bytes.len()
-                            );
-                            let routing_bytes = routing_bytes.clone();
-                            client
+                if let Some(routing_info_node) = child.get_optional_child("routing_info")
+                    && let Some(routing_bytes) = routing_info_node.content_bytes()
+                    && !routing_bytes.is_empty()
+                {
+                    debug!(
+                        "Received edge routing info ({} bytes), storing for reconnection",
+                        routing_bytes.len()
+                    );
+                    let routing_bytes = routing_bytes.to_vec();
+                    let client_clone = client.clone();
+                    client
+                        .runtime
+                        .spawn(Box::pin(async move {
+                            client_clone
                                 .persistence_manager
                                 .modify_device(|device| {
                                     device.edge_routing_info = Some(routing_bytes);
                                 })
                                 .await;
-                        } else {
-                            debug!("Received empty edge routing info, ignoring");
-                        }
-                    } else {
-                        debug!("Edge routing info node has no bytes content");
-                    }
-                } else {
-                    debug!("Edge routing stanza has no routing_info child");
+                        }))
+                        .detach();
                 }
             }
-            "offline_preview" => {
+            InfoBulletinType::OfflinePreview => {
                 let mut attrs = child.attrs();
                 let total = attrs.optional_u64("count").unwrap_or(0) as i32;
                 let app_data_changes = attrs.optional_u64("appdata").unwrap_or(0) as i32;
                 let messages = attrs.optional_u64("message").unwrap_or(0) as i32;
                 let notifications = attrs.optional_u64("notification").unwrap_or(0) as i32;
                 let receipts = attrs.optional_u64("receipt").unwrap_or(0) as i32;
+                let calls = attrs.optional_u64("call").unwrap_or(0) as i32;
+                let statuses = attrs.optional_u64("status").unwrap_or(0) as i32;
 
                 debug!(
                     target: "Client/OfflineSync",
-                    "Offline preview: {} total ({} messages, {} notifications, {} receipts, {} app data changes)",
-                    total, messages, notifications, receipts, app_data_changes,
+                    "Offline preview: {} total ({} messages, {} statuses, {} notifications, {} receipts, {} calls, {} app data changes)",
+                    total, messages, statuses, notifications, receipts, calls, app_data_changes,
                 );
 
-                client
-                    .core
-                    .event_bus
-                    .dispatch(&Event::OfflineSyncPreview(OfflineSyncPreview {
-                        total,
-                        app_data_changes,
-                        messages,
-                        notifications,
-                        receipts,
-                    }));
+                client.core.event_bus.dispatch(Event::OfflineSyncPreview(
+                    OfflineSyncPreview::builder()
+                        .total(total)
+                        .app_data_changes(app_data_changes)
+                        .messages(messages)
+                        .notifications(notifications)
+                        .receipts(receipts)
+                        .calls(calls)
+                        .statuses(statuses)
+                        .build(),
+                ));
+
+                // Drive pull-based delivery: without this the server stops
+                // after the ~5-stanza primer and the rest of the backlog is
+                // never delivered (`WAWebOfflineHandler`). The claim binds
+                // to the entry generation and noted pacing. Only the send
+                // is spawned.
+                if total > 0 {
+                    crate::client::offline_resume::spawn_first_batch(
+                        Arc::clone(&client),
+                        scope.generation(),
+                        total as usize,
+                    );
+                }
             }
-            "offline" => {
+            InfoBulletinType::Offline => {
                 let mut attrs = child.attrs();
                 let count = attrs.optional_u64("count").unwrap_or(0) as i32;
 
                 debug!(target: "Client/OfflineSync", "Offline sync completed, received {} items", count);
+                client.complete_offline_sync(count).await;
 
-                // Signal that offline sync is complete - post-login tasks are waiting for this.
-                // This mimics WhatsApp Web's offlineDeliveryEnd event.
-                client.offline_sync_state.send_replace(true);
-
-                // NOTE: Session with primary phone (device 0) is established on login
-                // BEFORE offline messages arrive (see client.rs post-login task).
-                // This ensures PDO can send immediately when decryption fails.
-
+                let client_clone = Arc::clone(&client);
+                // Per-connection: the offline flush is tied to THIS connection.
+                // A reconnect fires the per-connection signal; the old task exits
+                // and the new connection spawns a fresh flush.
+                let shutdown = client_clone.connection_shutdown_signal();
                 client
-                    .core
-                    .event_bus
-                    .dispatch(&Event::OfflineSyncCompleted(OfflineSyncCompleted { count }));
+                    .runtime
+                    .spawn(Box::pin(async move {
+                        // WA Web: OFFLINE_DEVICE_SYNC_DELAY = 2000ms
+                        futures::select! {
+                            _ = client_clone.runtime.sleep(std::time::Duration::from_secs(2)).fuse() => {
+                                client_clone.flush_pending_device_sync().await;
+                            }
+                            _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => {}
+                        }
+                    }))
+                    .detach();
             }
-            "thread_metadata" => {
+            InfoBulletinType::ClientExpiration => {
+                handle_client_expiration(&client, child).await;
+            }
+            // WA Web parses this into its info-bulletin union and then has no
+            // `case` for it in the dispatch switch, so it is a marker the
+            // server sends and the client is expected to do nothing with.
+            // Named here so it does not read as a gap.
+            InfoBulletinType::PriorityOfflineComplete => {}
+            InfoBulletinType::ThreadMetadata => {
                 // Present in some sessions; safe to ignore for now until feature implemented.
                 debug!("Received thread metadata, ignoring for now.");
             }
-            _ => {
+            InfoBulletinType::Tos => {
+                // WAWebTos.maybeUpdateServer can synchronize locally accepted
+                // notices through a separate IQ. We do not model that state;
+                // keep the missing behavior visible without inventing acceptance.
+                log_unsupported_capability(
+                    &client,
+                    WARNED_TOS,
+                    "Known ib child <tos>: local terms-of-service acceptance synchronization is not implemented",
+                );
+            }
+            InfoBulletinType::RecoveryNonce => {
+                // WA Web 2.3000.1047483476 resolves a pending CTWA nonce waiter
+                // for use_case=547 and warns on unsolicited/unsupported pushes.
+                // This workflow is not implemented here. Neither bulletin needs
+                // an ACK, and the recovery code must never enter this diagnostic.
+                log_unsupported_capability(
+                    &client,
+                    WARNED_RECOVERY_NONCE,
+                    "Known ib child <recovery_nonce>: CTWA access-token nonce recovery is not implemented",
+                );
+            }
+            InfoBulletinType::Unknown => {
                 warn!("Unhandled ib child: <{}>", child.tag);
             }
         }
+    }
+
+    if !immediate_bits.is_empty() {
+        spawn_dirty_batch_task(client.clone(), immediate_bits, false, scope);
+    }
+    if !waiting_bits.is_empty() {
+        spawn_dirty_batch_task(client, waiting_bits, true, scope);
+    }
+}
+
+/// Groups markers by the offline barrier and spawns one grouped clean per
+/// class. Waiting bits (groups, newsletter) clean after offline delivery
+/// end, as WA Web's handler waits there. Immediate bits must not wait: a
+/// syncd marker drives the app-state resync in the worker, and parking it
+/// behind the drain would delay unrelated app-state progress. WA Web
+/// clears in one IQ after concurrent handlers settle. Grouping here is by
+/// barrier compatibility instead: at most two clean IQs per bulletin.
+fn spawn_dirty_batch_task(
+    client: Arc<Client>,
+    bits: Vec<DirtyBit>,
+    wait_for_offline: bool,
+    scope: crate::client::SyncScope,
+) {
+    let runtime = client.runtime.clone();
+    runtime
+        .spawn(Box::pin(run_dirty_batch(
+            client,
+            bits,
+            wait_for_offline,
+            scope,
+        )))
+        .detach();
+}
+
+/// One barrier class to completion: optional offline wait, admission on
+/// `scope`, one grouped clean, then the syncd resync a marker in the class
+/// triggers. Split from the spawn so tests can await it with a retired
+/// scope and observe that nothing is sent.
+async fn run_dirty_batch(
+    client_clone: Arc<Client>,
+    bits: Vec<DirtyBit>,
+    wait_for_offline: bool,
+    scope: crate::client::SyncScope,
+) {
+    let needs_resync = bits
+        .iter()
+        .any(|bit| bit.dirty_type == DirtyType::SyncdAppState);
+
+    // Groups/newsletter_metadata: wait for offline sync per WAWebHandleDirtyBits.
+    if wait_for_offline {
+        client_clone.wait_for_offline_delivery_end().await;
+    }
+    if client_clone.is_shutting_down() {
+        return;
+    }
+    // The wait above can outlast the connection that asked for this,
+    // and the report is keyed to the scope opened before it — so a
+    // task that ran on the replacement socket would do the work only
+    // to have it thrown away, taking the retry with it. Stop before
+    // doing any.
+    if let Err(lost) = client_clone.admits(scope) {
+        debug!(target: "Client/AppState", "Dirty-bit task cancelled after the offline wait: {lost:?}");
+        return;
+    }
+
+    if let Err(e) = client_clone.clean_dirty_bits_batch(bits).await
+        && !client_clone.is_shutting_down()
+    {
+        warn!("Failed to send clean dirty bits IQ: {e:?}");
+    }
+
+    // Rebound, not dropped. The server has already accepted the dirty
+    // bit as clean, so it will not raise it again, and an ordinary
+    // reconnect with a known push name runs no app-state bootstrap —
+    // returning here would leave these collections stale until
+    // something unrelated asked. The work carries over to the live
+    // connection; only the retired generation's outcome would not.
+    let mut scope = scope;
+    if scope.rebind(
+        client_clone
+            .connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst),
+    ) {
+        debug!(
+            target: "Client/AppState",
+            "Dirty-bit resync rebinding after the clean IQ"
+        );
+    }
+
+    if needs_resync && !client_clone.is_shutting_down() {
+        info!("syncd_app_state dirty -- re-syncing all app state collections");
+        let requested = vec![
+            WAPatchName::CriticalBlock,
+            WAPatchName::CriticalUnblockLow,
+            WAPatchName::RegularLow,
+            WAPatchName::RegularHigh,
+            WAPatchName::Regular,
+        ];
+        let result = client_clone
+            .sync_collections_batched(requested.clone(), scope)
+            .await;
+        // Rebound again after the batch. The scope was pinned before
+        // it, so a reconnect during the sync would have
+        // `report_background_sync` discard the outcome — and with it
+        // the retry — for collections whose dirty bit the server
+        // already considers clean. Reporting against the live
+        // connection keeps the retry, and the outcome describes the
+        // collections either way.
+        let mut scope = scope;
+        scope.rebind(
+            client_clone
+                .connection_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        // Reported unless the client is going away for good. A planned
+        // reconnect used to drop this, which took the retry with it —
+        // and the server already considers the dirty bit clean, so
+        // nothing would ask again. The scheduler rebinds once the
+        // replacement is live.
+        if !client_clone.is_terminal() {
+            client_clone.report_background_sync(
+                "app state re-sync after dirty notification",
+                scope,
+                crate::client::SyncSettles::JustTheCollections,
+                &requested,
+                result,
+            );
+        }
+    }
+}
+
+const WARNED_TOS: u8 = 1;
+const WARNED_RECOVERY_NONCE: u8 = 2;
+
+fn log_unsupported_capability(client: &Client, bit: u8, message: &'static str) {
+    use std::sync::atomic::Ordering;
+
+    // Capability support does not change on reconnect. Keep the first warning
+    // for each Client's lifetime, then retain subsequent arrivals at DEBUG.
+    // Only diagnostic bookkeeping is shared; no payload or state is published.
+    let warned = &client.unsupported_ib_warnings;
+    if warned.load(Ordering::Relaxed) & bit != 0 {
+        debug!("{message}");
+    } else if log::log_enabled!(log::Level::Warn) {
+        // Do not spend the first warning while WARN is filtered out. A racing
+        // caller may have warned since the load; fetch_or elects just one.
+        if warned.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            warn!("{message}; further occurrences for this client are logged at DEBUG");
+        } else {
+            debug!("{message}");
+        }
+    }
+}
+
+/// `<ib><client_expiration t=...>`: the server naming the date it expects to
+/// stop accepting this build.
+///
+/// Recorded rather than acted on. The deadline is notice about the *build*, not
+/// about this connection: the server keeps serving until the date arrives, and
+/// what to do before then -- ship a newer version, alert an operator -- is the
+/// consumer's call, not something this client can decide by disconnecting.
+///
+/// Stamped with the running version, because a deadline issued against one
+/// build says nothing about the next.
+async fn handle_client_expiration(client: &Arc<Client>, child: &wacore_binary::NodeRef<'_>) {
+    // WA Web parses this as `attrIntRange(node, "t", 0, undefined)`: present
+    // and non-negative, or a parse failure -- never silently absent. The
+    // distinction matters here because an absent `t` is a withdrawal, so a
+    // value we cannot read must not be mistaken for one and clear a deadline
+    // the server never retracted. Read presence first, then the value.
+    let raw = child.attrs().optional_string("t");
+    let t = match raw.as_deref() {
+        None => None,
+        // `parse::<i64>` rejects a non-numeric value and one past `i64::MAX` in
+        // one step; the sign check is WA Web's `min = 0`.
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(t) if t >= 0 => Some(t),
+            _ => {
+                warn!(target: "Client/Ib", "client_expiration carried an unusable t={raw:?}; ignoring");
+                return;
+            }
+        },
+    };
+    let snapshot = client.persistence_manager.get_device_snapshot();
+    let version = (
+        snapshot.app_version_primary,
+        snapshot.app_version_secondary,
+        snapshot.app_version_tertiary,
+    );
+    let decision = ServerClientExpiration::decide(
+        snapshot.server_client_expiration.as_ref(),
+        t,
+        client.runtime.wall_time_secs(),
+        version,
+    );
+
+    let (command, event) = match decision {
+        ClientExpirationUpdate::Unchanged => {
+            debug!(
+                target: "Client/Ib",
+                "client_expiration t={t:?} is not sooner than the deadline held; ignoring"
+            );
+            return;
+        }
+        ClientExpirationUpdate::Clear => {
+            // Nothing held means nothing to withdraw, and an event announcing a
+            // change that did not happen would be worse than silence.
+            if snapshot.server_client_expiration.is_none() {
+                return;
+            }
+            // A record left from an earlier build is dropped -- it describes a
+            // build that is no longer running -- but silently: this build never
+            // had a deadline, so it has nothing withdrawn from it.
+            let applied = ServerClientExpiration::held_for(
+                snapshot.server_client_expiration.as_ref(),
+                version,
+            )
+            .is_some();
+            if !applied {
+                client
+                    .persistence_manager
+                    .process_command(DeviceCommand::SetServerClientExpiration(None))
+                    .await;
+                return;
+            }
+            info!(target: "Client/Ib", "server withdrew the client expiration deadline");
+            (
+                None,
+                ClientExpirationChanged::builder()
+                    .version(version)
+                    .withdrawn(true)
+                    .build(),
+            )
+        }
+        ClientExpirationUpdate::Set(expiration) => {
+            info!(
+                target: "Client/Ib",
+                "server set the client expiration deadline to {} for build {:?}",
+                expiration.expires_at, expiration.version
+            );
+            let event = ClientExpirationChanged::builder()
+                .expires_at(expiration.expires_at)
+                .version(expiration.version)
+                .withdrawn(false)
+                .build();
+            (Some(expiration), event)
+        }
+    };
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetServerClientExpiration(command))
+        .await;
+    client
+        .core
+        .event_bus
+        .dispatch(Event::ClientExpirationChanged(event));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::{TestEventCollector, create_test_client};
+    use wacore_binary::builder::NodeBuilder;
+
+    fn ib_with(child: wacore_binary::Node) -> wacore_binary::Node {
+        NodeBuilder::new("ib").children([child]).build()
+    }
+
+    #[tokio::test]
+    async fn known_unsupported_bulletins_are_not_reported_as_unknown() {
+        if crate::test_utils::log_capture::delegated_to_child(
+            "handlers::ib::tests::known_unsupported_bulletins_are_not_reported_as_unknown",
+        ) {
+            return;
+        }
+        let logs = crate::test_utils::log_capture::session();
+        // Each client must announce each missing capability independently.
+        for client_index in 0..2 {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let collector = Arc::new(TestEventCollector::default());
+            let _subscription = client.subscribe_handler(collector.clone());
+            let snapshot = client.persistence_manager.get_device_snapshot();
+
+            // Fictional values deliberately appear in attributes and content, so
+            // dumping a bulletin in either a log or an event fails this test.
+            for child in [
+                NodeBuilder::new("recovery_nonce")
+                    .attr("code", "synthetic-secret-code")
+                    .attr("use_case", "547")
+                    .bytes(b"synthetic-secret-body".to_vec())
+                    .build(),
+                NodeBuilder::new("recovery_nonce")
+                    .attr("code", "synthetic-other-secret")
+                    .attr("use_case", "999")
+                    .build(),
+                NodeBuilder::new("recovery_nonce").build(),
+                NodeBuilder::new("tos")
+                    .children([NodeBuilder::new("notice")
+                        .attr("id", "synthetic-notice")
+                        .build()])
+                    .build(),
+                NodeBuilder::new("tos").build(),
+                NodeBuilder::new("sonar")
+                    .attr("code", "synthetic-unknown-secret")
+                    .build(),
+                NodeBuilder::new("sonar").build(),
+                NodeBuilder::new("unknown").build(),
+            ] {
+                let bulletin = NodeBuilder::new("ib")
+                    .attr("id", "synthetic-ib")
+                    .attr("from", "s.whatsapp.net")
+                    .children([child])
+                    .build();
+                let node = crate::test_utils::node_to_owned_ref(&bulletin);
+                // Even with enough addressing for an ACK, the dispatcher must
+                // leave it unsent. Returning handled below also avoids a NACK.
+                assert!(!client.should_ack(node.get()));
+                let mut cancelled = false;
+                assert!(IbHandler.handle(client.clone(), node, &mut cancelled).await);
+                assert!(!cancelled);
+            }
+
+            let records = logs.records_for("whatsapp_rust::handlers::ib");
+            let expected = vec![
+                (log::Level::Warn, "Known ib child <recovery_nonce>: CTWA access-token nonce recovery is not implemented; further occurrences for this client are logged at DEBUG".into()),
+                (log::Level::Debug, "Known ib child <recovery_nonce>: CTWA access-token nonce recovery is not implemented".into()),
+                (log::Level::Debug, "Known ib child <recovery_nonce>: CTWA access-token nonce recovery is not implemented".into()),
+                (log::Level::Warn, "Known ib child <tos>: local terms-of-service acceptance synchronization is not implemented; further occurrences for this client are logged at DEBUG".into()),
+                (log::Level::Debug, "Known ib child <tos>: local terms-of-service acceptance synchronization is not implemented".into()),
+                (log::Level::Warn, "Unhandled ib child: <sonar>".into()),
+                (log::Level::Warn, "Unhandled ib child: <sonar>".into()),
+                (log::Level::Warn, "Unhandled ib child: <unknown>".into()),
+            ];
+            assert_eq!(&records[client_index * expected.len()..], expected);
+
+            assert!(
+                collector.events().is_empty(),
+                "no public nonce or acceptance event"
+            );
+            assert!(
+                transport.sent().is_empty(),
+                "IB requires no ACK; do not invent a ToS acceptance IQ"
+            );
+            assert!(
+                Arc::ptr_eq(&snapshot, &client.persistence_manager.get_device_snapshot()),
+                "unsupported bulletins must not mutate device state"
+            );
+        }
+    }
+
+    fn client_expiration(t: Option<i64>) -> wacore_binary::Node {
+        let mut b = NodeBuilder::new("client_expiration");
+        if let Some(t) = t {
+            b = b.attr("t", t.to_string());
+        }
+        ib_with(b.build())
+    }
+
+    /// The stored deadline, read by borrowing from the cached snapshot rather
+    /// than cloning the record out of it.
+    fn stored_deadline(client: &Arc<Client>) -> Option<i64> {
+        client
+            .persistence_manager
+            .get_device_snapshot()
+            .server_client_expiration
+            .as_ref()
+            .map(|e| e.expires_at)
+    }
+
+    /// The deadline is persisted, not just announced: a consumer that restarts
+    /// before the next `<ib>` still knows the build is being retired.
+    #[tokio::test]
+    async fn a_client_expiration_is_persisted_and_announced() {
+        let client = create_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+
+        let far = wacore::time::now_secs() as i64 + 90 * 86_400;
+        handle_ib_impl(client.clone(), &client_expiration(Some(far)).as_node_ref()).await;
+
+        let snapshot = client.persistence_manager.get_device_snapshot();
+        let stored = snapshot
+            .server_client_expiration
+            .as_ref()
+            .expect("deadline stored");
+        assert_eq!(stored.expires_at, far);
+        assert!(stored.applies_to((
+            snapshot.app_version_primary,
+            snapshot.app_version_secondary,
+            snapshot.app_version_tertiary,
+        )));
+
+        assert!(collector.events().iter().any(|event| matches!(
+            &**event,
+            Event::ClientExpirationChanged(ClientExpirationChanged {
+                expires_at: Some(t),
+                withdrawn: false,
+                ..
+            }) if *t == far
+        )));
+    }
+
+    /// A restatement that changes nothing must stay silent, or a consumer
+    /// wired to alert on this event would alert on every reconnect.
+    #[tokio::test]
+    async fn an_unchanged_deadline_is_not_reannounced() {
+        let client = create_test_client().await;
+        let far = wacore::time::now_secs() as i64 + 90 * 86_400;
+        handle_ib_impl(client.clone(), &client_expiration(Some(far)).as_node_ref()).await;
+
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+        handle_ib_impl(client.clone(), &client_expiration(Some(far)).as_node_ref()).await;
+
+        assert!(
+            !collector
+                .events()
+                .iter()
+                .any(|e| matches!(&**e, Event::ClientExpirationChanged(_))),
+            "restating the same deadline must not dispatch"
+        );
+        assert_eq!(stored_deadline(&client), Some(far));
+    }
+
+    /// `<client_expiration>` with no `t` retracts the deadline.
+    #[tokio::test]
+    async fn a_missing_t_withdraws_the_deadline() {
+        let client = create_test_client().await;
+        let far = wacore::time::now_secs() as i64 + 90 * 86_400;
+        handle_ib_impl(client.clone(), &client_expiration(Some(far)).as_node_ref()).await;
+
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+        handle_ib_impl(client.clone(), &client_expiration(None).as_node_ref()).await;
+
+        assert!(stored_deadline(&client).is_none());
+        assert!(collector.events().iter().any(|event| matches!(
+            &**event,
+            Event::ClientExpirationChanged(ClientExpirationChanged {
+                expires_at: None,
+                withdrawn: true,
+                ..
+            })
+        )));
+    }
+
+    /// Nothing held means nothing to withdraw, so the common case -- a server
+    /// that never set a deadline -- announces nothing.
+    #[tokio::test]
+    async fn withdrawing_a_deadline_never_held_is_silent() {
+        let client = create_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+
+        handle_ib_impl(client.clone(), &client_expiration(None).as_node_ref()).await;
+
+        assert!(stored_deadline(&client).is_none());
+        assert!(
+            !collector
+                .events()
+                .iter()
+                .any(|e| matches!(&**e, Event::ClientExpirationChanged(_)))
+        );
+    }
+
+    /// A `t` we cannot read is not a withdrawal. Treating it as one would let
+    /// a malformed or out-of-range value clear a deadline the server never
+    /// retracted.
+    #[tokio::test]
+    async fn an_unusable_t_leaves_the_deadline_alone() {
+        let client = create_test_client().await;
+        let far = wacore::time::now_secs() as i64 + 90 * 86_400;
+        handle_ib_impl(client.clone(), &client_expiration(Some(far)).as_node_ref()).await;
+
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+
+        for bad in ["9223372036854775808", "-1", "soon", ""] {
+            let node = ib_with(NodeBuilder::new("client_expiration").attr("t", bad).build());
+            handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+            assert_eq!(
+                stored_deadline(&client),
+                Some(far),
+                "t={bad:?} must not disturb the stored deadline"
+            );
+        }
+        assert!(
+            !collector
+                .events()
+                .iter()
+                .any(|e| matches!(&**e, Event::ClientExpirationChanged(_))),
+            "an unusable t announces nothing"
+        );
+    }
+
+    fn dirty_ib(markers: &[(&str, &str)]) -> wacore_binary::Node {
+        NodeBuilder::new("ib")
+            .children(
+                markers
+                    .iter()
+                    .map(|(ty, ts)| {
+                        NodeBuilder::new("dirty")
+                            .attr("type", *ty)
+                            .attr("timestamp", *ts)
+                            .build()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .build()
+    }
+
+    fn sent_iq_id(node: &wacore_binary::OwnedNodeRef) -> String {
+        node.get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned()
+    }
+
+    /// Decodes the dirty clean IQ at `index`, answers it with a result, and
+    /// returns its `(type, timestamp)` children in wire order.
+    async fn answer_clean_iq(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+    ) -> Vec<(String, Option<String>)> {
+        let frame = crate::test_utils::decode_sent_iq(transport, index).await;
+        let node = frame.get();
+        assert_eq!(node.tag.as_ref(), "iq");
+        let mut attrs = node.attrs();
+        assert_eq!(
+            attrs.optional_string("xmlns").as_deref(),
+            Some("urn:xmpp:whatsapp:dirty")
+        );
+        assert_eq!(attrs.optional_string("type").as_deref(), Some("set"));
+        let id = sent_iq_id(&frame);
+        let children = node.children().expect("clean IQ children");
+        let mut cleaned = Vec::with_capacity(children.len());
+        for clean in children.iter() {
+            assert_eq!(clean.tag.as_ref(), "clean");
+            let mut clean_attrs = clean.attrs();
+            cleaned.push((
+                clean_attrs
+                    .optional_string("type")
+                    .expect("clean type")
+                    .into_owned(),
+                clean_attrs
+                    .optional_string("timestamp")
+                    .map(|s| s.into_owned()),
+            ));
+        }
+        let result = NodeBuilder::new("iq").attr("type", "result").build();
+        crate::test_utils::answer_iq(client, &id, &result).await;
+        cleaned
+    }
+
+    /// One bulletin with markers from both barrier classes costs one grouped
+    /// clean per class, not one per marker. The immediate class cleans and
+    /// starts its app-state resync without waiting for offline delivery end,
+    /// so a delayed groups or newsletter bit cannot park unrelated app-state
+    /// progress behind the drain. The waiting class cleans grouped only
+    /// after offline end. Each marker still dispatches its own event.
+    #[tokio::test]
+    async fn mixed_bulletin_cleans_by_barrier_class_without_delaying_app_state() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_drain_mode_for_tests();
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+
+        let node = dirty_ib(&[
+            ("groups", "1725000201"),
+            ("syncd_app_state", "1725000202"),
+            ("account_sync", "1725000203"),
+            ("newsletter_metadata", "1725000204"),
+        ]);
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+
+        let events: Vec<(String, Option<u64>)> = collector
+            .events()
+            .iter()
+            .filter_map(|event| match event.as_ref() {
+                Event::DirtyState(state) => {
+                    Some((state.dirty_type.as_str().to_string(), state.timestamp))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                ("groups".to_string(), Some(1725000201)),
+                ("syncd_app_state".to_string(), Some(1725000202)),
+                ("account_sync".to_string(), Some(1725000203)),
+                ("newsletter_metadata".to_string(), Some(1725000204)),
+            ],
+            "one DirtyState event per marker, in bulletin order"
+        );
+
+        // Frame 0 is the immediate class clean, sent without any offline wait.
+        crate::test_utils::poll_until("immediate clean frame", || transport.sent_count() >= 1)
+            .await;
+        let cleaned = answer_clean_iq(&client, &transport, 0).await;
+        assert_eq!(
+            cleaned,
+            vec![
+                (
+                    "syncd_app_state".to_string(),
+                    Some("1725000202".to_string())
+                ),
+                ("account_sync".to_string(), Some("1725000203".to_string())),
+            ]
+        );
+
+        // The syncd resync starts next, still before offline delivery end.
+        crate::test_utils::poll_until("app-state resync frame", || transport.sent_count() >= 2)
+            .await;
+        let resync_frame = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        assert_eq!(
+            resync_frame
+                .get()
+                .attrs()
+                .optional_string("xmlns")
+                .as_deref(),
+            Some("w:sync:app:state"),
+            "the frame after the immediate clean is the app-state batch sync"
+        );
+
+        client.complete_offline_sync(0).await;
+        crate::test_utils::poll_until("waiting clean frame", || transport.sent_count() >= 3).await;
+        let cleaned = answer_clean_iq(&client, &transport, 2).await;
+        assert_eq!(
+            cleaned,
+            vec![
+                ("groups".to_string(), Some("1725000201".to_string())),
+                (
+                    "newsletter_metadata".to_string(),
+                    Some("1725000204".to_string())
+                ),
+            ],
+            "the waiting class cleans as one grouped IQ after offline end"
+        );
+        assert_eq!(
+            transport.sent_count(),
+            3,
+            "two cleans and one resync frame in total"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// A failed grouped clean does not strand the syncd resync: the batch
+    /// still runs and reports through the background scheduler, as the
+    /// per-bit path did after a failed single-bit clean.
+    #[tokio::test]
+    async fn failed_grouped_clean_still_resyncs_syncd_app_state() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+
+        let node = dirty_ib(&[
+            ("syncd_app_state", "1725000211"),
+            ("account_sync", "1725000212"),
+        ]);
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+
+        crate::test_utils::poll_until("clean frame", || transport.sent_count() >= 1).await;
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        let error_response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", sent_iq_id(&frame))
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "synthetic failure")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &sent_iq_id(&frame), &error_response).await;
+
+        crate::test_utils::poll_until("resync frame after failed clean", || {
+            transport.sent_count() >= 2
+        })
+        .await;
+        let resync_frame = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        {
+            let sent = resync_frame.get();
+            let mut attrs = sent.attrs();
+            assert_eq!(
+                attrs.optional_string("xmlns").as_deref(),
+                Some("w:sync:app:state"),
+                "the frame after the failed clean is the app-state batch sync"
+            );
+            assert_eq!(attrs.optional_string("type").as_deref(), Some("set"));
+            let sync = sent.get_optional_child("sync").expect("sync payload");
+            let mut names: Vec<String> = sync
+                .get_children_by_tag("collection")
+                .map(|collection| {
+                    collection
+                        .attrs()
+                        .optional_string("name")
+                        .expect("collection name")
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                vec![
+                    "critical_block".to_string(),
+                    "critical_unblock_low".to_string(),
+                    "regular".to_string(),
+                    "regular_high".to_string(),
+                    "regular_low".to_string(),
+                ],
+                "the resync asks for every app-state collection"
+            );
+        }
+        let batch_response = crate::client::batch_result(
+            &sent_iq_id(&resync_frame),
+            &[
+                ("critical_block", None),
+                ("critical_unblock_low", None),
+                ("regular", None),
+                ("regular_high", None),
+                ("regular_low", None),
+            ],
+        );
+        crate::test_utils::answer_iq(&client, &sent_iq_id(&resync_frame), &batch_response).await;
+        client.signal_shutdown_sync();
+    }
+
+    /// A worker carrying a retired scope sends nothing in either class. The
+    /// worker future is awaited directly, so its completion is the signal:
+    /// no polling for frames that must not appear.
+    #[tokio::test]
+    async fn dirty_batch_with_retired_scope_sends_nothing() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_drain_mode_for_tests();
+
+        let scope = client.sync_scope(None);
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        client.set_generation_for_test(generation + 1, std::sync::atomic::Ordering::SeqCst);
+        client.complete_offline_sync(0).await;
+
+        run_dirty_batch(
+            client.clone(),
+            vec![DirtyBit::with_timestamp(DirtyType::Groups, 1725000221)],
+            true,
+            scope,
+        )
+        .await;
+        run_dirty_batch(
+            client.clone(),
+            vec![DirtyBit::with_timestamp(DirtyType::AccountSync, 1725000222)],
+            false,
+            scope,
+        )
+        .await;
+
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "a retired scope sends no clean in either class"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn valid_dirty_marker_dispatches_typed_event() {
+        let client = create_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+        let node = NodeBuilder::new("ib")
+            .children([NodeBuilder::new("dirty")
+                .attr("type", "account_sync")
+                .attr("timestamp", "1725000000")
+                .build()])
+            .build();
+
+        handle_ib_impl(client, &node.as_node_ref()).await;
+
+        assert!(collector.events().iter().any(|event| {
+            matches!(
+                &**event,
+                Event::DirtyState(DirtyState {
+                    dirty_type: DirtyType::AccountSync,
+                    timestamp: Some(1_725_000_000),
+                    ..
+                })
+            )
+        }));
     }
 }
