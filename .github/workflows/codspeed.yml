@@ -268,7 +268,7 @@ jobs:
       # this action, and read the PR right after the bump against the new
       # baseline, not the old one. `cycle-estimation: false` reverts it.
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        uses: CodSpeedHQ/action@3035313c2eadbc2a714709ef24bffd2f82b9c469 # v5.8.2
         env:
           MBX_DISABLE: "1"
           SHARD_PACKAGES: ${{ matrix.shard.packages }}
@@ -405,7 +405,7 @@ jobs:
       # workspace default-member, so a bare `cargo codspeed run` discovers no
       # benchmarks for it ("No benchmarks found for the simulation mode").
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        uses: CodSpeedHQ/action@3035313c2eadbc2a714709ef24bffd2f82b9c469 # v5.8.2
         env:
           MBX_DISABLE: "1"
           MOCK_SERVER_URL: "wss://127.0.0.1:8080/ws/chat"
